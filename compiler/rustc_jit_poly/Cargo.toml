@@ -1,0 +1,12 @@
+[package]
+name = "rustc_jit_poly"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+# tidy-alphabetical-start
+rustc_attr_ir = { path = "../rustc_attr_ir" }
+rustc_hir = { path = "../rustc_hir" }
+rustc_jit_hooks = { path = "../rustc_jit_hooks" }
+rustc_middle = { path = "../rustc_middle" }
+# tidy-alphabetical-end

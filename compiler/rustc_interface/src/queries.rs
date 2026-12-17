@@ -127,6 +127,10 @@ impl Linker {
         // any more, we can finalize it (which involves renaming it)
         rustc_incremental::finalize_session_directory(sess, incr_comp_session, self.crate_hash);
 
+        if std::env::var("CARGO_JIT_RESIDENT").as_deref() == Ok("1") {
+            return;
+        }
+
         // The `HostMetadata` offload pass only writes the kernel manifest.
         // Codegen was already skipped so there are no files to link.
         if sess

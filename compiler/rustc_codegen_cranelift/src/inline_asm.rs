@@ -5,7 +5,6 @@ use std::fmt::Write;
 use cranelift_codegen::isa::CallConv;
 use rustc_abi::CanonAbi;
 use rustc_ast::ast::{InlineAsmOptions, InlineAsmTemplatePiece};
-use rustc_hir::attrs::lang_items::LangItem;
 use rustc_middle::mir::interpret::{GlobalAlloc, PointerArithmetic, Scalar as ConstScalar};
 use rustc_middle::ty::layout::FnAbiOf;
 use rustc_span::sym;
@@ -20,6 +19,10 @@ pub(crate) enum CInlineAsmOperand<'tcx> {
         reg: InlineAsmRegOrRegClass,
         value: Value,
     },
+    InCValue {
+        reg: InlineAsmRegOrRegClass,
+        value: CValue<'tcx>,
+    },
     Out {
         reg: InlineAsmRegOrRegClass,
         late: bool,
@@ -31,12 +34,23 @@ pub(crate) enum CInlineAsmOperand<'tcx> {
         in_value: Value,
         out_place: Option<CPlace<'tcx>>,
     },
+    InOutCValue {
+        reg: InlineAsmRegOrRegClass,
+        _late: bool,
+        in_value: CValue<'tcx>,
+        out_place: Option<CPlace<'tcx>>,
+    },
     Const {
         value: String,
     },
     Symbol {
         symbol: String,
     },
+}
+
+enum CInlineAsmInput<'tcx> {
+    Val(Value),
+    CVal(CValue<'tcx>),
 }
 
 pub(crate) fn codegen_inline_asm_terminator<'tcx>(
@@ -78,20 +92,19 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
     let operands = operands
         .iter()
         .map(|operand| match *operand {
-            InlineAsmOperand::In { reg, ref value } => CInlineAsmOperand::In {
-                reg,
-                value: crate::base::codegen_operand(fx, value).load_scalar(fx),
-            },
+            InlineAsmOperand::In { reg, ref value } => {
+                CInlineAsmOperand::InCValue { reg, value: crate::base::codegen_operand(fx, value) }
+            }
             InlineAsmOperand::Out { reg, late, ref place } => CInlineAsmOperand::Out {
                 reg,
                 late,
                 place: place.map(|place| crate::base::codegen_place(fx, place)),
             },
             InlineAsmOperand::InOut { reg, late, ref in_value, ref out_place } => {
-                CInlineAsmOperand::InOut {
+                CInlineAsmOperand::InOutCValue {
                     reg,
                     _late: late,
-                    in_value: crate::base::codegen_operand(fx, in_value).load_scalar(fx),
+                    in_value: crate::base::codegen_operand(fx, in_value),
                     out_place: out_place.map(|place| crate::base::codegen_place(fx, place)),
                 }
             }
@@ -269,22 +282,33 @@ pub(crate) fn codegen_inline_asm_inner<'tcx>(
     let generated_asm = asm_gen.generate_asm_wrapper(&asm_name);
     fx.inline_asm.push_str(&generated_asm);
 
-    let mut inputs = Vec::new();
+    let mut inputs: Vec<(Size, CInlineAsmInput<'tcx>)> = Vec::new();
     let mut outputs = Vec::new();
     for (i, operand) in operands.iter().enumerate() {
-        match operand {
+        match *operand {
             CInlineAsmOperand::In { reg: _, value } => {
-                inputs.push((asm_gen.stack_slots_input[i].unwrap(), *value));
+                inputs.push((asm_gen.stack_slots_input[i].unwrap(), CInlineAsmInput::Val(value)));
+            }
+            CInlineAsmOperand::InCValue { reg: _, value } => {
+                inputs.push((asm_gen.stack_slots_input[i].unwrap(), CInlineAsmInput::CVal(value)));
             }
             CInlineAsmOperand::Out { reg: _, late: _, place } => {
                 if let Some(place) = place {
-                    outputs.push((asm_gen.stack_slots_output[i].unwrap(), *place));
+                    outputs.push((asm_gen.stack_slots_output[i].unwrap(), place));
                 }
             }
             CInlineAsmOperand::InOut { reg: _, _late: _, in_value, out_place } => {
-                inputs.push((asm_gen.stack_slots_input[i].unwrap(), *in_value));
+                inputs
+                    .push((asm_gen.stack_slots_input[i].unwrap(), CInlineAsmInput::Val(in_value)));
                 if let Some(out_place) = out_place {
-                    outputs.push((asm_gen.stack_slots_output[i].unwrap(), *out_place));
+                    outputs.push((asm_gen.stack_slots_output[i].unwrap(), out_place));
+                }
+            }
+            CInlineAsmOperand::InOutCValue { reg: _, _late: _, in_value, out_place } => {
+                inputs
+                    .push((asm_gen.stack_slots_input[i].unwrap(), CInlineAsmInput::CVal(in_value)));
+                if let Some(out_place) = out_place {
+                    outputs.push((asm_gen.stack_slots_output[i].unwrap(), out_place));
                 }
             }
             CInlineAsmOperand::Const { value: _ } | CInlineAsmOperand::Symbol { symbol: _ } => {}
@@ -323,7 +347,8 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
         // Add explicit registers to the allocated set.
         for (i, operand) in self.operands.iter().enumerate() {
             match *operand {
-                CInlineAsmOperand::In { reg: InlineAsmRegOrRegClass::Reg(reg), .. } => {
+                CInlineAsmOperand::In { reg: InlineAsmRegOrRegClass::Reg(reg), .. }
+                | CInlineAsmOperand::InCValue { reg: InlineAsmRegOrRegClass::Reg(reg), .. } => {
                     regs[i] = Some(reg);
                     allocated.entry(reg).or_default().0 = true;
                 }
@@ -336,7 +361,10 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                     allocated.entry(reg).or_default().1 = true;
                 }
                 CInlineAsmOperand::Out { reg: InlineAsmRegOrRegClass::Reg(reg), .. }
-                | CInlineAsmOperand::InOut { reg: InlineAsmRegOrRegClass::Reg(reg), .. } => {
+                | CInlineAsmOperand::InOut { reg: InlineAsmRegOrRegClass::Reg(reg), .. }
+                | CInlineAsmOperand::InOutCValue {
+                    reg: InlineAsmRegOrRegClass::Reg(reg), ..
+                } => {
                     regs[i] = Some(reg);
                     allocated.insert(reg, (true, true));
                 }
@@ -354,6 +382,10 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                 }
                 | CInlineAsmOperand::InOut {
                     reg: InlineAsmRegOrRegClass::RegClass(class), ..
+                }
+                | CInlineAsmOperand::InOutCValue {
+                    reg: InlineAsmRegOrRegClass::RegClass(class),
+                    ..
                 } => {
                     let mut alloc_reg = None;
                     for &reg in &map[&class] {
@@ -381,7 +413,11 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
         // Allocate in/lateout.
         for (i, operand) in self.operands.iter().enumerate() {
             match *operand {
-                CInlineAsmOperand::In { reg: InlineAsmRegOrRegClass::RegClass(class), .. } => {
+                CInlineAsmOperand::In { reg: InlineAsmRegOrRegClass::RegClass(class), .. }
+                | CInlineAsmOperand::InCValue {
+                    reg: InlineAsmRegOrRegClass::RegClass(class),
+                    ..
+                } => {
                     let mut alloc_reg = None;
                     for &reg in &map[&class] {
                         let mut used = false;
@@ -485,7 +521,9 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
 
         // Allocate stack slots for inout
         for (i, operand) in self.operands.iter().enumerate() {
-            if let CInlineAsmOperand::InOut { reg, out_place: Some(_), .. } = *operand {
+            if let CInlineAsmOperand::InOut { reg, out_place: Some(_), .. }
+            | CInlineAsmOperand::InOutCValue { reg, out_place: Some(_), .. } = *operand
+            {
                 let slot = new_slot(reg.reg_class());
                 slots_input[i] = Some(slot);
                 slots_output[i] = Some(slot);
@@ -499,7 +537,9 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
         for (i, operand) in self.operands.iter().enumerate() {
             match *operand {
                 CInlineAsmOperand::In { reg, .. }
-                | CInlineAsmOperand::InOut { reg, out_place: None, .. } => {
+                | CInlineAsmOperand::InCValue { reg, .. }
+                | CInlineAsmOperand::InOut { reg, out_place: None, .. }
+                | CInlineAsmOperand::InOutCValue { reg, out_place: None, .. } => {
                     slots_input[i] = Some(new_slot(reg.reg_class()));
                 }
                 _ => (),
@@ -604,8 +644,10 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                 InlineAsmTemplatePiece::Placeholder { operand_idx, modifier, span: _ } => {
                     match self.operands[*operand_idx] {
                         CInlineAsmOperand::In { .. }
+                        | CInlineAsmOperand::InCValue { .. }
                         | CInlineAsmOperand::Out { .. }
-                        | CInlineAsmOperand::InOut { .. } => {
+                        | CInlineAsmOperand::InOut { .. }
+                        | CInlineAsmOperand::InOutCValue { .. } => {
                             if self.options.contains(InlineAsmOptions::ATT_SYNTAX) {
                                 generated_asm.push('%');
                             }
@@ -881,7 +923,7 @@ fn call_inline_asm<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     asm_name: &str,
     slot_size: Size,
-    inputs: Vec<(Size, Value)>,
+    inputs: Vec<(Size, CInlineAsmInput<'tcx>)>,
     outputs: Vec<(Size, CPlace<'tcx>)>,
 ) {
     let stack_slot =
@@ -904,12 +946,14 @@ fn call_inline_asm<'tcx>(
         fx.add_comment(inline_asm_func, asm_name);
     }
 
-    for (offset, value) in inputs {
-        stack_slot.offset(fx, i32::try_from(offset.bytes()).unwrap().into()).store(
-            fx,
-            value,
-            MemFlagsData::trusted(),
-        );
+    for (offset, input) in inputs {
+        let slot_ptr = stack_slot.offset(fx, i32::try_from(offset.bytes()).unwrap().into());
+        match input {
+            CInlineAsmInput::Val(value) => slot_ptr.store(fx, value, MemFlagsData::trusted()),
+            CInlineAsmInput::CVal(cval) => {
+                CPlace::for_ptr(slot_ptr, cval.layout()).write_cvalue(fx, cval);
+            }
+        }
     }
 
     let stack_slot_addr = stack_slot.get_addr(fx);
@@ -917,28 +961,7 @@ fn call_inline_asm<'tcx>(
     fx.bcx.ins().call(inline_asm_func, &[stack_slot_addr]);
 
     for (offset, place) in outputs {
-        let ty = if place.layout().ty.is_simd() {
-            let (lane_count, lane_type) = place.layout().ty.simd_size_and_type(fx.tcx);
-            asm_clif_type(fx, lane_type).unwrap().by(lane_count.try_into().unwrap()).unwrap()
-        } else {
-            asm_clif_type(fx, place.layout().ty).unwrap()
-        };
-        let value = stack_slot.offset(fx, i32::try_from(offset.bytes()).unwrap().into()).load(
-            fx,
-            ty,
-            MemFlagsData::trusted(),
-        );
-        place.write_cvalue(fx, CValue::by_val(value, place.layout()));
-    }
-}
-
-fn asm_clif_type<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<types::Type> {
-    match ty.kind() {
-        // Adapted from https://github.com/rust-lang/rust/blob/df44a57fd29fca899ce473f85ed64efd0708dd7c/compiler/rustc_hir_typeck/src/inline_asm.rs#L180-L183
-        ty::Adt(adt, args) if fx.tcx.is_lang_item(adt.did(), LangItem::MaybeUninit) => {
-            let ty = args.type_at(0);
-            fx.clif_type(ty)
-        }
-        _ => fx.clif_type(ty),
+        let slot_ptr = stack_slot.offset(fx, i32::try_from(offset.bytes()).unwrap().into());
+        place.write_cvalue(fx, CValue::by_ref(slot_ptr, place.layout()));
     }
 }

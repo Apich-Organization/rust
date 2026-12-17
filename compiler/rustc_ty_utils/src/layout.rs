@@ -712,11 +712,24 @@ fn layout_of_uncached<'tcx>(
                 return map_layout(cx.calc.layout_of_union(&def.repr(), &variants));
             }
 
+            let canonical_jit_layout = tcx.sess.opts.unstable_opts.jit_canonical_layout
+                && (def.did().is_local()
+                    || rustc_jit_hooks::hot_crates()
+                        .is_hot_crate(tcx.crate_name(def.did().krate).as_str()))
+                && !def.repr().transparent()
+                && !def.repr().simd()
+                && !def.repr().c()
+                && !def.repr().packed();
             // UnsafeCell and UnsafePinned both disable niche optimizations
-            let is_special_no_niche = def.is_unsafe_cell() || def.is_unsafe_pinned();
+            let is_special_no_niche =
+                def.is_unsafe_cell() || def.is_unsafe_pinned() || canonical_jit_layout;
+            let mut jit_repr = def.repr();
+            if canonical_jit_layout {
+                jit_repr.flags.insert(abi::ReprFlags::IS_LINEAR);
+            }
 
             let discr_range_of_repr = |min: RangeFrom<i128>, max: RangeToInclusive<u128>| {
-                abi::Integer::discr_range_of_repr(tcx, ty, &def.repr(), min.start, max.last)
+                abi::Integer::discr_range_of_repr(tcx, ty, &jit_repr, min.start, max.last)
             };
 
             // We shouldn't be computing the layout of discrs that fail typeck
@@ -752,7 +765,7 @@ fn layout_of_uncached<'tcx>(
             let mut layout = cx
                 .calc
                 .layout_of_struct_or_enum(
-                    &def.repr(),
+                    &jit_repr,
                     &variants,
                     def.is_enum(),
                     is_special_no_niche,
@@ -781,7 +794,7 @@ fn layout_of_uncached<'tcx>(
                 *variants[FIRST_VARIANT].raw.last_mut().unwrap() = tail_replacement;
 
                 let Ok(unsized_layout) = cx.calc.layout_of_struct_or_enum(
-                    &def.repr(),
+                    &jit_repr,
                     &variants,
                     def.is_enum(),
                     is_special_no_niche,

@@ -173,8 +173,10 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
             }
         }
 
-        "llvm.x86.sse.max.ps" => {
-            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_max_ps&ig_expand=4357
+        "llvm.x86.sse.max.ps"
+        | "llvm.x86.sse2.max.pd"
+        | "llvm.x86.avx.max.ps.256"
+        | "llvm.x86.avx.max.pd.256" => {
             intrinsic_args!(fx, args => (a, b); intrinsic);
 
             simd_pair_for_each_lane(
@@ -182,12 +184,17 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 a,
                 b,
                 ret,
-                &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| fx.bcx.ins().fmax(a_lane, b_lane),
+                &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| {
+                    let gt = fx.bcx.ins().fcmp(FloatCC::GreaterThan, a_lane, b_lane);
+                    fx.bcx.ins().select(gt, a_lane, b_lane)
+                },
             );
         }
 
-        "llvm.x86.sse.min.ps" => {
-            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_min_ps&ig_expand=4489
+        "llvm.x86.sse.min.ps"
+        | "llvm.x86.sse2.min.pd"
+        | "llvm.x86.avx.min.ps.256"
+        | "llvm.x86.avx.min.pd.256" => {
             intrinsic_args!(fx, args => (a, b); intrinsic);
 
             simd_pair_for_each_lane(
@@ -195,47 +202,112 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 a,
                 b,
                 ret,
-                &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| fx.bcx.ins().fmin(a_lane, b_lane),
+                &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| {
+                    let lt = fx.bcx.ins().fcmp(FloatCC::LessThan, a_lane, b_lane);
+                    fx.bcx.ins().select(lt, a_lane, b_lane)
+                },
             );
         }
 
-        "llvm.x86.sse.cmp.ps" | "llvm.x86.sse2.cmp.pd" => {
+        "llvm.x86.sse.max.ss" | "llvm.x86.sse2.max.sd" => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let (lane_count, lane_ty) = a.layout().ty.simd_size_and_type(fx.tcx);
+            let lane_layout = fx.layout_of(lane_ty);
+            let a0 = a.value_lane(fx, 0).load_scalar(fx);
+            let b0 = b.value_lane(fx, 0).load_scalar(fx);
+            let gt = fx.bcx.ins().fcmp(FloatCC::GreaterThan, a0, b0);
+            let res0 = fx.bcx.ins().select(gt, a0, b0);
+            ret.place_lane(fx, 0).write_cvalue(fx, CValue::by_val(res0, lane_layout));
+            for lane_idx in 1..lane_count {
+                let lane = a.value_lane(fx, lane_idx);
+                ret.place_lane(fx, lane_idx).write_cvalue(fx, lane);
+            }
+        }
+
+        "llvm.x86.sse.min.ss" | "llvm.x86.sse2.min.sd" => {
+            intrinsic_args!(fx, args => (a, b); intrinsic);
+            let (lane_count, lane_ty) = a.layout().ty.simd_size_and_type(fx.tcx);
+            let lane_layout = fx.layout_of(lane_ty);
+            let a0 = a.value_lane(fx, 0).load_scalar(fx);
+            let b0 = b.value_lane(fx, 0).load_scalar(fx);
+            let lt = fx.bcx.ins().fcmp(FloatCC::LessThan, a0, b0);
+            let res0 = fx.bcx.ins().select(lt, a0, b0);
+            ret.place_lane(fx, 0).write_cvalue(fx, CValue::by_val(res0, lane_layout));
+            for lane_idx in 1..lane_count {
+                let lane = a.value_lane(fx, lane_idx);
+                ret.place_lane(fx, lane_idx).write_cvalue(fx, lane);
+            }
+        }
+
+        "llvm.x86.sse.cmp.ps"
+        | "llvm.x86.sse2.cmp.pd"
+        | "llvm.x86.avx.cmp.ps.256"
+        | "llvm.x86.avx.cmp.pd.256" => {
             let (x, y, kind) = match args {
                 [x, y, kind] => (x, y, kind),
                 _ => bug!("wrong number of args for intrinsic {intrinsic}"),
             };
             let x = codegen_operand(fx, &x.node);
             let y = codegen_operand(fx, &y.node);
-            let kind = if let Some(const_) = kind.node.constant() {
-                crate::constant::eval_mir_constant(fx, const_).0
+            enum CmpKind {
+                Cc(FloatCC),
+                Const(bool),
+                Dynamic { want_eq: Value, want_lt: Value, want_gt: Value, want_un: Value },
+            }
+
+            let cmp_kind = if let Some(const_) = kind.node.constant() {
+                let kind = crate::constant::eval_mir_constant(fx, const_).0;
+                let raw_kind: i32 = kind
+                    .try_to_scalar()
+                    .and_then(|s| s.to_bits(s.size()).discard_err())
+                    .unwrap_or_else(|| panic!("kind not scalar: {:?}", kind))
+                    .try_into()
+                    .unwrap();
+                match raw_kind & 0x1f {
+                    _CMP_EQ_OQ | _CMP_EQ_OS => CmpKind::Cc(FloatCC::Equal),
+                    _CMP_LT_OS | _CMP_LT_OQ => CmpKind::Cc(FloatCC::LessThan),
+                    _CMP_LE_OS | _CMP_LE_OQ => CmpKind::Cc(FloatCC::LessThanOrEqual),
+                    _CMP_UNORD_Q | _CMP_UNORD_S => CmpKind::Cc(FloatCC::Unordered),
+                    _CMP_NEQ_UQ | _CMP_NEQ_US => CmpKind::Cc(FloatCC::NotEqual),
+                    _CMP_NLT_US | _CMP_NLT_UQ => {
+                        CmpKind::Cc(FloatCC::UnorderedOrGreaterThanOrEqual)
+                    }
+                    _CMP_NLE_US | _CMP_NLE_UQ => CmpKind::Cc(FloatCC::UnorderedOrGreaterThan),
+                    _CMP_ORD_Q | _CMP_ORD_S => CmpKind::Cc(FloatCC::Ordered),
+                    _CMP_EQ_UQ | _CMP_EQ_US => CmpKind::Cc(FloatCC::UnorderedOrEqual),
+                    _CMP_NGE_US | _CMP_NGE_UQ => CmpKind::Cc(FloatCC::UnorderedOrLessThan),
+                    _CMP_NGT_US | _CMP_NGT_UQ => CmpKind::Cc(FloatCC::UnorderedOrLessThanOrEqual),
+                    _CMP_FALSE_OQ | _CMP_FALSE_OS => CmpKind::Const(false),
+                    _CMP_NEQ_OQ | _CMP_NEQ_OS => CmpKind::Cc(FloatCC::OrderedNotEqual),
+                    _CMP_GE_OS | _CMP_GE_OQ => CmpKind::Cc(FloatCC::GreaterThanOrEqual),
+                    _CMP_GT_OS | _CMP_GT_OQ => CmpKind::Cc(FloatCC::GreaterThan),
+                    _CMP_TRUE_UQ | _CMP_TRUE_US => CmpKind::Const(true),
+
+                    kind => unreachable!("unexpected cmp kind: {kind}"),
+                }
             } else {
-                unreachable!("{kind:?}")
-            };
-
-            let flt_cc = match kind
-                .try_to_bits(Size::from_bytes(1))
-                .unwrap_or_else(|| panic!("kind not scalar: {:?}", kind))
-                .try_into()
-                .unwrap()
-            {
-                _CMP_EQ_OQ | _CMP_EQ_OS => FloatCC::Equal,
-                _CMP_LT_OS | _CMP_LT_OQ => FloatCC::LessThan,
-                _CMP_LE_OS | _CMP_LE_OQ => FloatCC::LessThanOrEqual,
-                _CMP_UNORD_Q | _CMP_UNORD_S => FloatCC::Unordered,
-                _CMP_NEQ_UQ | _CMP_NEQ_US => FloatCC::NotEqual,
-                _CMP_NLT_US | _CMP_NLT_UQ => FloatCC::UnorderedOrGreaterThanOrEqual,
-                _CMP_NLE_US | _CMP_NLE_UQ => FloatCC::UnorderedOrGreaterThan,
-                _CMP_ORD_Q | _CMP_ORD_S => FloatCC::Ordered,
-                _CMP_EQ_UQ | _CMP_EQ_US => FloatCC::UnorderedOrEqual,
-                _CMP_NGE_US | _CMP_NGE_UQ => FloatCC::UnorderedOrLessThan,
-                _CMP_NGT_US | _CMP_NGT_UQ => FloatCC::UnorderedOrLessThanOrEqual,
-                _CMP_FALSE_OQ | _CMP_FALSE_OS => todo!(),
-                _CMP_NEQ_OQ | _CMP_NEQ_OS => FloatCC::OrderedNotEqual,
-                _CMP_GE_OS | _CMP_GE_OQ => FloatCC::GreaterThanOrEqual,
-                _CMP_GT_OS | _CMP_GT_OQ => FloatCC::GreaterThan,
-                _CMP_TRUE_UQ | _CMP_TRUE_US => todo!(),
-
-                kind => unreachable!("kind {:?}", kind),
+                let imm_val = codegen_operand(fx, &kind.node).load_scalar(fx);
+                let imm_ty = fx.bcx.func.dfg.value_type(imm_val);
+                let imm_i32 = if imm_ty == types::I32 {
+                    imm_val
+                } else if imm_ty.bits() < 32 {
+                    fx.bcx.ins().uextend(types::I32, imm_val)
+                } else {
+                    fx.bcx.ins().ireduce(types::I32, imm_val)
+                };
+                let imm4 = fx.bcx.ins().band_imm_u(imm_i32, 0x0f);
+                let extract_flag = |fx: &mut FunctionCx<'_, '_, '_>, mask: i64| -> Value {
+                    let m = fx.bcx.ins().iconst(types::I32, mask);
+                    let shifted = fx.bcx.ins().ushr(m, imm4);
+                    let bit = fx.bcx.ins().band_imm_u(shifted, 1);
+                    fx.bcx.ins().ireduce(types::I8, bit)
+                };
+                CmpKind::Dynamic {
+                    want_eq: extract_flag(fx, 0xA5A5),
+                    want_lt: extract_flag(fx, 0x9696),
+                    want_gt: extract_flag(fx, 0xF0F0),
+                    want_un: extract_flag(fx, 0x8778),
+                }
             };
 
             // Copied from stdarch
@@ -305,12 +377,111 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
             const _CMP_TRUE_US: i32 = 0x1f;
 
             simd_pair_for_each_lane(fx, x, y, ret, &|fx, lane_ty, res_lane_ty, x_lane, y_lane| {
-                let res_lane = match lane_ty.kind() {
-                    ty::Float(_) => fx.bcx.ins().fcmp(flt_cc, x_lane, y_lane),
+                let res_lane = match (&cmp_kind, lane_ty.kind()) {
+                    (CmpKind::Cc(flt_cc), ty::Float(_)) => {
+                        fx.bcx.ins().fcmp(*flt_cc, x_lane, y_lane)
+                    }
+                    (CmpKind::Const(v), ty::Float(_)) => {
+                        fx.bcx.ins().iconst(types::I8, i64::from(*v))
+                    }
+                    (CmpKind::Dynamic { want_eq, want_lt, want_gt, want_un }, ty::Float(_)) => {
+                        let is_eq = fx.bcx.ins().fcmp(FloatCC::Equal, x_lane, y_lane);
+                        let is_lt = fx.bcx.ins().fcmp(FloatCC::LessThan, x_lane, y_lane);
+                        let is_gt = fx.bcx.ins().fcmp(FloatCC::GreaterThan, x_lane, y_lane);
+                        let is_un = fx.bcx.ins().fcmp(FloatCC::Unordered, x_lane, y_lane);
+                        let m_eq = fx.bcx.ins().band(is_eq, *want_eq);
+                        let m_lt = fx.bcx.ins().band(is_lt, *want_lt);
+                        let m_gt = fx.bcx.ins().band(is_gt, *want_gt);
+                        let m_un = fx.bcx.ins().band(is_un, *want_un);
+                        let eq_or_lt = fx.bcx.ins().bor(m_eq, m_lt);
+                        let gt_or_un = fx.bcx.ins().bor(m_gt, m_un);
+                        fx.bcx.ins().bor(eq_or_lt, gt_or_un)
+                    }
                     _ => unreachable!("{:?}", lane_ty),
                 };
                 bool_to_zero_or_max_uint(fx, res_lane_ty, res_lane)
             });
+        }
+        "llvm.x86.sse.cmp.ss" | "llvm.x86.sse2.cmp.sd" => {
+            let (x, y, kind) = match args {
+                [x, y, kind] => (x, y, kind),
+                _ => bug!("wrong number of args for intrinsic {intrinsic}"),
+            };
+            let x = codegen_operand(fx, &x.node);
+            let y = codegen_operand(fx, &y.node);
+            let (lane_count, _lane_ty) = x.layout().ty.simd_size_and_type(fx.tcx);
+            let res_lane_ty = ret.layout().ty.simd_size_and_type(fx.tcx).1;
+            let x0 = x.value_lane(fx, 0).load_scalar(fx);
+            let y0 = y.value_lane(fx, 0).load_scalar(fx);
+            let cmp_bool = if let Some(const_) = kind.node.constant() {
+                let kv = crate::constant::eval_mir_constant(fx, const_).0;
+                let k: i32 = kv
+                    .try_to_scalar()
+                    .and_then(|s| s.to_bits(s.size()).discard_err())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                match k & 0x1f {
+                    0x00 | 0x10 => fx.bcx.ins().fcmp(FloatCC::Equal, x0, y0),
+                    0x01 | 0x11 => fx.bcx.ins().fcmp(FloatCC::LessThan, x0, y0),
+                    0x02 | 0x12 => fx.bcx.ins().fcmp(FloatCC::LessThanOrEqual, x0, y0),
+                    0x03 | 0x13 => fx.bcx.ins().fcmp(FloatCC::Unordered, x0, y0),
+                    0x04 | 0x14 => fx.bcx.ins().fcmp(FloatCC::NotEqual, x0, y0),
+                    0x05 | 0x15 => {
+                        fx.bcx.ins().fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, x0, y0)
+                    }
+                    0x06 | 0x16 => fx.bcx.ins().fcmp(FloatCC::UnorderedOrGreaterThan, x0, y0),
+                    0x07 | 0x17 => fx.bcx.ins().fcmp(FloatCC::Ordered, x0, y0),
+                    0x08 | 0x18 => fx.bcx.ins().fcmp(FloatCC::UnorderedOrEqual, x0, y0),
+                    0x09 | 0x19 => fx.bcx.ins().fcmp(FloatCC::UnorderedOrLessThan, x0, y0),
+                    0x0a | 0x1a => fx.bcx.ins().fcmp(FloatCC::UnorderedOrLessThanOrEqual, x0, y0),
+                    0x0b | 0x1b => fx.bcx.ins().iconst(types::I8, 0),
+                    0x0c | 0x1c => fx.bcx.ins().fcmp(FloatCC::OrderedNotEqual, x0, y0),
+                    0x0d | 0x1d => fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, x0, y0),
+                    0x0e | 0x1e => fx.bcx.ins().fcmp(FloatCC::GreaterThan, x0, y0),
+                    0x0f | 0x1f => fx.bcx.ins().iconst(types::I8, 1),
+                    _ => unreachable!(),
+                }
+            } else {
+                let imm_val = codegen_operand(fx, &kind.node).load_scalar(fx);
+                let imm_ty = fx.bcx.func.dfg.value_type(imm_val);
+                let imm_i32 = if imm_ty == types::I32 {
+                    imm_val
+                } else if imm_ty.bits() < 32 {
+                    fx.bcx.ins().uextend(types::I32, imm_val)
+                } else {
+                    fx.bcx.ins().ireduce(types::I32, imm_val)
+                };
+                let imm4 = fx.bcx.ins().band_imm_u(imm_i32, 0x0f);
+                let extract = |fx: &mut FunctionCx<'_, '_, '_>, mask: i64| -> Value {
+                    let m = fx.bcx.ins().iconst(types::I32, mask);
+                    let shifted = fx.bcx.ins().ushr(m, imm4);
+                    let bit = fx.bcx.ins().band_imm_u(shifted, 1);
+                    fx.bcx.ins().ireduce(types::I8, bit)
+                };
+                let want_eq = extract(fx, 0xA5A5);
+                let want_lt = extract(fx, 0x9696);
+                let want_gt = extract(fx, 0xF0F0);
+                let want_un = extract(fx, 0x8778);
+                let is_eq = fx.bcx.ins().fcmp(FloatCC::Equal, x0, y0);
+                let is_lt = fx.bcx.ins().fcmp(FloatCC::LessThan, x0, y0);
+                let is_gt = fx.bcx.ins().fcmp(FloatCC::GreaterThan, x0, y0);
+                let is_un = fx.bcx.ins().fcmp(FloatCC::Unordered, x0, y0);
+                let a = fx.bcx.ins().band(is_eq, want_eq);
+                let b = fx.bcx.ins().band(is_lt, want_lt);
+                let c = fx.bcx.ins().band(is_gt, want_gt);
+                let d = fx.bcx.ins().band(is_un, want_un);
+                let ab = fx.bcx.ins().bor(a, b);
+                let cd = fx.bcx.ins().bor(c, d);
+                fx.bcx.ins().bor(ab, cd)
+            };
+            let mask0 = bool_to_zero_or_max_uint(fx, res_lane_ty, cmp_bool);
+            ret.place_lane(fx, 0)
+                .write_cvalue(fx, CValue::by_val(mask0, fx.layout_of(res_lane_ty)));
+            for lane_idx in 1..lane_count {
+                let lane = x.value_lane(fx, lane_idx);
+                ret.place_lane(fx, lane_idx).write_cvalue(fx, lane);
+            }
         }
         "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
             let (a, b) = match args {
@@ -345,15 +516,16 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 }
             }
         }
-        "llvm.x86.avx2.permd" => {
-            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_permutevar8x32_epi32
+        "llvm.x86.avx2.permd" | "llvm.x86.avx2.permps" => {
             intrinsic_args!(fx, args => (a, idx); intrinsic);
+            let lane_ty = a.layout().ty.simd_size_and_type(fx.tcx).1;
 
             for j in 0..=7 {
                 let index = idx.value_typed_lane(fx, fx.tcx.types.u32, j).load_scalar(fx);
+                let index = fx.bcx.ins().band_imm_u(index, 0x7);
                 let index = fx.bcx.ins().uextend(fx.pointer_type, index);
                 let value = a.value_lane_dyn(fx, index).load_scalar(fx);
-                ret.place_typed_lane(fx, fx.tcx.types.u32, j).to_ptr().store(
+                ret.place_typed_lane(fx, lane_ty, j).to_ptr().store(
                     fx,
                     value,
                     MemFlagsData::trusted(),
@@ -503,7 +675,44 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                 },
             );
         }
-        "llvm.x86.sse2.psra.w" => {
+        "llvm.x86.sse2.psll.w"
+        | "llvm.x86.sse2.psll.d"
+        | "llvm.x86.sse2.psll.q"
+        | "llvm.x86.avx2.psll.w"
+        | "llvm.x86.avx2.psll.d"
+        | "llvm.x86.avx2.psll.q" => {
+            intrinsic_args!(fx, args => (a, count); intrinsic);
+            let count_lane = count.force_stack(fx).0.load(fx, types::I64, MemFlagsData::trusted());
+            let lane_ty = fx.clif_type(a.layout().ty.simd_size_and_type(fx.tcx).1).unwrap();
+            let zero = fx.bcx.ins().iconst(lane_ty, 0);
+            let limit = fx.bcx.ins().iconst(types::I64, i64::from(lane_ty.bits()));
+            let in_range = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, count_lane, limit);
+            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, a_lane| {
+                let shifted = fx.bcx.ins().ishl(a_lane, count_lane);
+                fx.bcx.ins().select(in_range, shifted, zero)
+            });
+        }
+        "llvm.x86.sse2.psrl.w"
+        | "llvm.x86.sse2.psrl.d"
+        | "llvm.x86.sse2.psrl.q"
+        | "llvm.x86.avx2.psrl.w"
+        | "llvm.x86.avx2.psrl.d"
+        | "llvm.x86.avx2.psrl.q" => {
+            intrinsic_args!(fx, args => (a, count); intrinsic);
+            let count_lane = count.force_stack(fx).0.load(fx, types::I64, MemFlagsData::trusted());
+            let lane_ty = fx.clif_type(a.layout().ty.simd_size_and_type(fx.tcx).1).unwrap();
+            let zero = fx.bcx.ins().iconst(lane_ty, 0);
+            let limit = fx.bcx.ins().iconst(types::I64, i64::from(lane_ty.bits()));
+            let in_range = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, count_lane, limit);
+            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, a_lane| {
+                let shifted = fx.bcx.ins().ushr(a_lane, count_lane);
+                fx.bcx.ins().select(in_range, shifted, zero)
+            });
+        }
+        "llvm.x86.sse2.psra.w"
+        | "llvm.x86.sse2.psra.d"
+        | "llvm.x86.avx2.psra.w"
+        | "llvm.x86.avx2.psra.d" => {
             intrinsic_args!(fx, args => (a, count); intrinsic);
 
             let count_lane = count.force_stack(fx).0.load(fx, types::I64, MemFlagsData::trusted());
@@ -514,6 +723,164 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
             // FIXME use vector instructions when possible
             simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, a_lane| {
                 fx.bcx.ins().sshr(a_lane, saturated_count)
+            });
+        }
+        "llvm.x86.avx2.psllv.d"
+        | "llvm.x86.avx2.psllv.d.256"
+        | "llvm.x86.avx2.psllv.q"
+        | "llvm.x86.avx2.psllv.q.256" => {
+            intrinsic_args!(fx, args => (a, counts); intrinsic);
+            simd_pair_for_each_lane(
+                fx,
+                a,
+                counts,
+                ret,
+                &|fx, lane_ty, _res_lane_ty, a_lane, cnt| {
+                    let clif_ty = fx.clif_type(lane_ty).unwrap();
+                    let zero = fx.bcx.ins().iconst(clif_ty, 0);
+                    let in_range = crate::common::codegen_icmp_imm(
+                        fx,
+                        IntCC::UnsignedLessThan,
+                        cnt,
+                        i128::from(clif_ty.bits()),
+                    );
+                    let shifted = fx.bcx.ins().ishl(a_lane, cnt);
+                    fx.bcx.ins().select(in_range, shifted, zero)
+                },
+            );
+        }
+        "llvm.x86.avx2.psrlv.d"
+        | "llvm.x86.avx2.psrlv.d.256"
+        | "llvm.x86.avx2.psrlv.q"
+        | "llvm.x86.avx2.psrlv.q.256" => {
+            intrinsic_args!(fx, args => (a, counts); intrinsic);
+            simd_pair_for_each_lane(
+                fx,
+                a,
+                counts,
+                ret,
+                &|fx, lane_ty, _res_lane_ty, a_lane, cnt| {
+                    let clif_ty = fx.clif_type(lane_ty).unwrap();
+                    let zero = fx.bcx.ins().iconst(clif_ty, 0);
+                    let in_range = crate::common::codegen_icmp_imm(
+                        fx,
+                        IntCC::UnsignedLessThan,
+                        cnt,
+                        i128::from(clif_ty.bits()),
+                    );
+                    let shifted = fx.bcx.ins().ushr(a_lane, cnt);
+                    fx.bcx.ins().select(in_range, shifted, zero)
+                },
+            );
+        }
+        "llvm.x86.avx2.psrav.d" | "llvm.x86.avx2.psrav.d.256" => {
+            intrinsic_args!(fx, args => (a, counts); intrinsic);
+            simd_pair_for_each_lane(
+                fx,
+                a,
+                counts,
+                ret,
+                &|fx, lane_ty, _res_lane_ty, a_lane, cnt| {
+                    let clif_ty = fx.clif_type(lane_ty).unwrap();
+                    let max_cnt = fx.bcx.ins().iconst(clif_ty, i64::from(clif_ty.bits() - 1));
+                    let sat = fx.bcx.ins().umin(cnt, max_cnt);
+                    fx.bcx.ins().sshr(a_lane, sat)
+                },
+            );
+        }
+        "llvm.x86.avx.cvtt.ps2dq.256"
+        | "llvm.x86.avx.cvt.ps2dq.256"
+        | "llvm.x86.sse2.cvttpd2dq"
+        | "llvm.x86.sse2.cvtpd2dq"
+        | "llvm.x86.avx.cvtt.pd2dq.256"
+        | "llvm.x86.avx.cvt.pd2dq.256" => {
+            intrinsic_args!(fx, args => (a); intrinsic);
+            let is_trunc = intrinsic.contains("cvtt");
+            let (src_lanes, src_elem) = a.layout().ty.simd_size_and_type(fx.tcx);
+            let dst_lanes = ret.layout().ty.simd_size_and_type(fx.tcx).0;
+            let is_f64 = matches!(src_elem.kind(), ty::Float(ty::FloatTy::F64));
+            let i32_layout = fx.layout_of(fx.tcx.types.i32);
+            for i in 0..dst_lanes {
+                let val = if i < src_lanes {
+                    let lane = a.value_lane(fx, i).load_scalar(fx);
+                    let rounded = if is_trunc {
+                        fx.bcx.ins().trunc(lane)
+                    } else {
+                        fx.bcx.ins().nearest(lane)
+                    };
+                    let sat = fx.bcx.ins().fcvt_to_sint_sat(types::I32, rounded);
+                    // x86 CVTPS2DQ/CVTPD2DQ returns 0x8000_0000 (i32::MIN) for NaN or out-of-range inputs.
+                    let (min_f, max_excl_f) = if is_f64 {
+                        (fx.bcx.ins().f64const(-2147483648.0), fx.bcx.ins().f64const(2147483648.0))
+                    } else {
+                        (fx.bcx.ins().f32const(-2147483648.0), fx.bcx.ins().f32const(2147483648.0))
+                    };
+                    let ge_min = fx.bcx.ins().fcmp(FloatCC::GreaterThanOrEqual, rounded, min_f);
+                    let lt_max = fx.bcx.ins().fcmp(FloatCC::LessThan, rounded, max_excl_f);
+                    let in_range = fx.bcx.ins().band(ge_min, lt_max);
+                    let indef = fx.bcx.ins().iconst(types::I32, i64::from(i32::MIN));
+                    fx.bcx.ins().select(in_range, sat, indef)
+                } else {
+                    fx.bcx.ins().iconst(types::I32, 0)
+                };
+                ret.place_lane(fx, i).write_cvalue(fx, CValue::by_val(val, i32_layout));
+            }
+        }
+        "llvm.x86.sse41.round.ps"
+        | "llvm.x86.sse41.round.pd"
+        | "llvm.x86.avx.round.ps.256"
+        | "llvm.x86.avx.round.pd.256" => {
+            intrinsic_args!(fx, args => (a, mode); intrinsic);
+            if let Some(mode_bits) = args[1].node.constant().and_then(|c| {
+                crate::constant::eval_mir_constant(fx, c)
+                    .0
+                    .try_to_scalar()
+                    .and_then(|s| s.to_bits(s.size()).discard_err())
+            }) {
+                simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, lane| match mode_bits
+                    & 0x3
+                {
+                    0 => fx.bcx.ins().nearest(lane),
+                    1 => fx.bcx.ins().floor(lane),
+                    2 => fx.bcx.ins().ceil(lane),
+                    3 => fx.bcx.ins().trunc(lane),
+                    _ => unreachable!(),
+                });
+            } else {
+                let mode_val = mode.load_scalar(fx);
+                let mode_i32 = if fx.bcx.func.dfg.value_type(mode_val) == types::I32 {
+                    mode_val
+                } else {
+                    fx.bcx.ins().ireduce(types::I32, mode_val)
+                };
+                let mode_masked = fx.bcx.ins().band_imm_u(mode_i32, 0x3);
+                simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, lane| {
+                    let r0 = fx.bcx.ins().nearest(lane);
+                    let r1 = fx.bcx.ins().floor(lane);
+                    let r2 = fx.bcx.ins().ceil(lane);
+                    let r3 = fx.bcx.ins().trunc(lane);
+                    let is_1 = fx.bcx.ins().icmp_imm_u(IntCC::Equal, mode_masked, 1);
+                    let is_2 = fx.bcx.ins().icmp_imm_u(IntCC::Equal, mode_masked, 2);
+                    let is_3 = fx.bcx.ins().icmp_imm_u(IntCC::Equal, mode_masked, 3);
+                    let s01 = fx.bcx.ins().select(is_1, r1, r0);
+                    let s012 = fx.bcx.ins().select(is_2, r2, s01);
+                    fx.bcx.ins().select(is_3, r3, s012)
+                });
+            }
+        }
+        "llvm.x86.sse.rcp.ps" | "llvm.x86.avx.rcp.ps.256" => {
+            intrinsic_args!(fx, args => (a); intrinsic);
+            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, lane| {
+                let one = fx.bcx.ins().f32const(1.0);
+                fx.bcx.ins().fdiv(one, lane)
+            });
+        }
+        "llvm.x86.sse.rsqrt.ps" | "llvm.x86.avx.rsqrt.ps.256" => {
+            intrinsic_args!(fx, args => (a); intrinsic);
+            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, lane| {
+                let one = fx.bcx.ins().f32const(1.0);
+                let sq = fx.bcx.ins().sqrt(lane);
+                fx.bcx.ins().fdiv(one, sq)
             });
         }
         "llvm.x86.sse2.psad.bw" | "llvm.x86.avx2.psad.bw" => {
@@ -628,7 +995,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
             }
         }
 
-        "llvm.x86.ssse3.pmul.hr.sw.128" => {
+        "llvm.x86.ssse3.pmul.hr.sw.128" | "llvm.x86.avx2.pmul.hr.sw" => {
             // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_mulhrs_epi16&ig_expand=4782
             intrinsic_args!(fx, args => (a, b); intrinsic);
 

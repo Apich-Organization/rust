@@ -8,11 +8,11 @@ use rustc_attr_ir::lang_items::LangItem;
 use rustc_middle::query::TyCtxtAt;
 use rustc_middle::traits;
 use rustc_middle::ty::adjustment::CustomCoerceUnsized;
-use rustc_middle::ty::{self, Ty};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_span::{ErrorGuaranteed, bug};
 
-mod collector;
+pub mod collector;
 mod diagnostics;
 mod graph_checks;
 mod mono_checks;
@@ -23,6 +23,13 @@ mod util;
 // Exposed so `rustc_codegen_ssa::base::codegen_crate` can trigger the
 // host-metadata manifest write.
 pub use offload::manifest::write_host_metadata_offload_manifest;
+
+/// Collects monomorphization items lazily for `cargo-jit` without caching on `TyCtxt`.
+pub fn collect_crate_mono_items_for_jit<'tcx>(
+    tcx: TyCtxt<'tcx>,
+) -> Vec<rustc_middle::mono::MonoItem<'tcx>> {
+    collector::collect_crate_mono_items(tcx, collector::MonoItemCollectionStrategy::Lazy).0
+}
 
 fn custom_coerce_unsize_info<'tcx>(
     tcx: TyCtxtAt<'tcx>,

@@ -661,7 +661,9 @@ pub(crate) fn codegen_terminator_call<'tcx>(
         let mut abi_params = mem::take(&mut fx.bcx.func.dfg.signatures[sig_ref].params);
 
         // Recalculate the parameters in the signature to ensure the signature contains the variadic arguments.
-        let has_return_arg = matches!(fn_abi.ret.mode, PassMode::Indirect { .. });
+        let has_return_arg = matches!(fn_abi.ret.mode, PassMode::Indirect { .. })
+            || (matches!(fn_abi.ret.mode, PassMode::Direct(_))
+                && !crate::intrinsics::is_supported_direct_simd(fn_abi.ret.layout));
         // Drop everything except the return argument (if there is one).
         abi_params.truncate(if has_return_arg { 1 } else { 0 });
         // Add the fixed arguments.

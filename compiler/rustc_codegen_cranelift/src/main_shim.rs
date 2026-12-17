@@ -96,11 +96,6 @@ pub(crate) fn maybe_create_entry_wrapper(
             let main_func_ref = m.declare_func_in_func(main_func_id, bcx.func);
 
             let result = if ignore_lang_start_wrapper {
-                // ignoring #[lang = "start"] as we are running in the jit
-                // FIXME set program arguments somehow
-                let call_inst = bcx.ins().call(main_func_ref, &[]);
-                let call_results = bcx.func.dfg.inst_results(call_inst).to_owned();
-
                 let termination_trait = tcx.require_lang_item(LangItem::Termination, DUMMY_SP);
                 let report = tcx
                     .associated_items(termination_trait)
@@ -125,14 +120,159 @@ pub(crate) fn maybe_create_entry_wrapper(
                     m.declare_function(report_name, Linkage::Import, &report_sig).unwrap();
                 let report_func_ref = m.declare_func_in_func(report_func_id, bcx.func);
 
-                // FIXME do proper abi handling instead of expecting the pass mode to be identical
-                // for returns and arguments.
-                let report_call_inst = bcx.ins().call(report_func_ref, &call_results);
+                let alloc_ret_slot =
+                    |bcx: &mut FunctionBuilder<'_>,
+                     layout: rustc_abi::TyAndLayout<'_, rustc_middle::ty::Ty<'_>>|
+                     -> (cranelift_codegen::ir::StackSlot, Value) {
+                        let align_shift = (layout.align.bytes().max(1).trailing_zeros()) as u8;
+                        let ss = bcx.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            layout.size.bytes().max(1) as u32,
+                            align_shift,
+                        ));
+                        let slot_ptr =
+                            bcx.ins().stack_addr(m.target_config().pointer_type(), ss, 0);
+                        (ss, slot_ptr)
+                    };
+
+                let report_call_inst = match (&main_sig.params.len(), &report_sig.params.len()) {
+                    (1, 1) => {
+                        let layout = tcx
+                            .layout_of(
+                                ty::TypingEnv::fully_monomorphized().as_query_input(main_ret_ty),
+                            )
+                            .unwrap();
+                        let (ss, slot_ptr) = alloc_ret_slot(&mut bcx, layout);
+                        bcx.ins().call(main_func_ref, &[slot_ptr]);
+                        if matches!(
+                            layout.backend_repr,
+                            rustc_abi::BackendRepr::Scalar(_)
+                                | rustc_abi::BackendRepr::Memory { .. }
+                        ) && report_sig.params[0].value_type != m.target_config().pointer_type()
+                            || matches!(layout.backend_repr, rustc_abi::BackendRepr::Scalar(_))
+                                && layout.size.bytes()
+                                    <= m.target_config().pointer_type().bytes() as u64
+                        {
+                            let v = bcx.ins().stack_load(
+                                m.target_config().pointer_type(),
+                                report_sig.params[0].value_type,
+                                ss,
+                                0,
+                            );
+                            bcx.ins().call(report_func_ref, &[v])
+                        } else {
+                            bcx.ins().call(report_func_ref, &[slot_ptr])
+                        }
+                    }
+                    (1, 0) => {
+                        let layout = tcx
+                            .layout_of(
+                                ty::TypingEnv::fully_monomorphized().as_query_input(main_ret_ty),
+                            )
+                            .unwrap();
+                        let (_ss, slot_ptr) = alloc_ret_slot(&mut bcx, layout);
+                        bcx.ins().call(main_func_ref, &[slot_ptr]);
+                        bcx.ins().call(report_func_ref, &[])
+                    }
+                    (1, _) => {
+                        let layout = tcx
+                            .layout_of(
+                                ty::TypingEnv::fully_monomorphized().as_query_input(main_ret_ty),
+                            )
+                            .unwrap();
+                        let (ss, slot_ptr) = alloc_ret_slot(&mut bcx, layout);
+                        bcx.ins().call(main_func_ref, &[slot_ptr]);
+                        let loaded: Vec<Value> =
+                            if let rustc_abi::BackendRepr::ScalarPair { b_offset, .. } =
+                                layout.backend_repr
+                            {
+                                let b_off = b_offset.bytes() as i32;
+                                vec![
+                                    bcx.ins().stack_load(
+                                        m.target_config().pointer_type(),
+                                        report_sig.params[0].value_type,
+                                        ss,
+                                        0,
+                                    ),
+                                    bcx.ins().stack_load(
+                                        m.target_config().pointer_type(),
+                                        report_sig.params[1].value_type,
+                                        ss,
+                                        b_off,
+                                    ),
+                                ]
+                            } else {
+                                report_sig
+                                    .params
+                                    .iter()
+                                    .scan(0i32, |off, p| {
+                                        let v = bcx.ins().stack_load(
+                                            m.target_config().pointer_type(),
+                                            p.value_type,
+                                            ss,
+                                            *off,
+                                        );
+                                        *off += p.value_type.bytes() as i32;
+                                        Some(v)
+                                    })
+                                    .collect()
+                            };
+                        bcx.ins().call(report_func_ref, &loaded)
+                    }
+                    (0, 1) => {
+                        let call_inst = bcx.ins().call(main_func_ref, &[]);
+                        let call_results = bcx.func.dfg.inst_results(call_inst).to_owned();
+                        let layout = tcx
+                            .layout_of(
+                                ty::TypingEnv::fully_monomorphized().as_query_input(main_ret_ty),
+                            )
+                            .unwrap();
+                        if call_results.len() == 1
+                            && report_sig.params[0].value_type
+                                == bcx.func.dfg.value_type(call_results[0])
+                        {
+                            bcx.ins().call(report_func_ref, &call_results)
+                        } else {
+                            let (ss, slot_ptr) = alloc_ret_slot(&mut bcx, layout);
+                            for (i, val) in call_results.iter().enumerate() {
+                                let off = if i == 0 {
+                                    0
+                                } else if i == 1
+                                    && let rustc_abi::BackendRepr::ScalarPair { b_offset, .. } =
+                                        layout.backend_repr
+                                {
+                                    b_offset.bytes() as i32
+                                } else {
+                                    call_results[..i]
+                                        .iter()
+                                        .map(|v| bcx.func.dfg.value_type(*v).bytes() as i32)
+                                        .sum()
+                                };
+                                bcx.ins().stack_store(
+                                    m.target_config().pointer_type(),
+                                    *val,
+                                    ss,
+                                    off,
+                                );
+                            }
+                            bcx.ins().call(report_func_ref, &[slot_ptr])
+                        }
+                    }
+                    _ => {
+                        let call_inst = bcx.ins().call(main_func_ref, &[]);
+                        let call_results = bcx.func.dfg.inst_results(call_inst).to_owned();
+                        bcx.ins().call(report_func_ref, &call_results)
+                    }
+                };
                 let res = bcx.func.dfg.inst_results(report_call_inst)[0];
-                match m.target_config().pointer_type() {
-                    types::I32 => res,
-                    types::I64 => bcx.ins().sextend(types::I64, res),
-                    _ => unimplemented!("16bit systems are not yet supported"),
+                let ptr_ty = m.target_config().pointer_type();
+                let res_ty = bcx.func.dfg.value_type(res);
+                if res_ty == ptr_ty {
+                    res
+                } else if res_ty.bits() < ptr_ty.bits() {
+                    bcx.ins().uextend(ptr_ty, res)
+                } else {
+                    bcx.ins().ireduce(ptr_ty, res)
                 }
             } else {
                 // Regular main fn invoked via start lang item.

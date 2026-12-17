@@ -12,6 +12,9 @@ rustc_codegen_ssa = { path = "../rustc_codegen_ssa" }
 
 rustc_driver = { path = "../rustc_driver" }
 rustc_driver_impl = { path = "../rustc_driver_impl" }
+rustc_jit_driver = { path = "../rustc_jit_driver" }
+rustc_jit_hooks = { path = "../rustc_jit_hooks" }
+rustc_jit_poly = { path = "../rustc_jit_poly" }
 
 rustc_public = { path = "../rustc_public" }
 

@@ -406,7 +406,7 @@ impl<'a> CrateLocator<'a> {
         let interface_suffix = ".rs";
 
         let mut candidates: FxIndexMap<
-            _,
+            std::borrow::Cow<'_, str>,
             (FxIndexSet<_>, FxIndexSet<_>, FxIndexSet<_>, FxIndexSet<_>),
         > = Default::default();
 
@@ -446,7 +446,8 @@ impl<'a> CrateLocator<'a> {
             {
                 info!("lib candidate: {}", spf_path.display());
 
-                let (rlibs, rmetas, dylibs, interfaces) = candidates.entry(hash).or_default();
+                let (rlibs, rmetas, dylibs, interfaces) =
+                    candidates.entry(std::borrow::Cow::Borrowed(hash)).or_default();
                 {
                     // As a performance optimisation we canonicalize the path and skip
                     // ones we've already seen. This allows us to ignore crates
@@ -466,6 +467,35 @@ impl<'a> CrateLocator<'a> {
                     CrateFlavor::Dylib => dylibs.insert(spf_path),
                     CrateFlavor::SDylib => interfaces.insert(spf_path),
                 };
+            }
+        }
+        if rustc_jit_hooks::mem_rmeta().is_enabled() {
+            for mem_key in rustc_jit_hooks::mem_rmeta()
+                .matching_rmeta_keys(rmeta_prefix.as_str(), rmeta_suffix)
+            {
+                let path = PathBuf::from(&mem_key);
+                let prefix_lower;
+                let suffix_lower;
+                let (pfx, sfx) = if cfg!(windows) {
+                    prefix_lower = rmeta_prefix.to_ascii_lowercase();
+                    suffix_lower = rmeta_suffix.to_ascii_lowercase();
+                    (prefix_lower.as_str(), suffix_lower.as_str())
+                } else {
+                    (rmeta_prefix.as_str(), rmeta_suffix)
+                };
+                let hash_str = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .and_then(|f| f.strip_prefix(pfx))
+                    .and_then(|f| f.strip_suffix(sfx))
+                    .unwrap_or("")
+                    .to_string();
+                let (_, rmetas, _, _) =
+                    candidates.entry(std::borrow::Cow::Owned(hash_str)).or_default();
+                let canon = try_canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_paths.insert(canon) {
+                    rmetas.insert(path);
+                }
             }
         }
 
@@ -596,7 +626,10 @@ impl<'a> CrateLocator<'a> {
         let mut err_data: Option<Vec<PathBuf>> = None;
         for lib in m {
             info!("{} reading metadata from: {}", flavor, lib.display());
-            if flavor == CrateFlavor::Rmeta && lib.metadata().is_ok_and(|m| m.len() == 0) {
+            if flavor == CrateFlavor::Rmeta
+                && !rustc_jit_hooks::mem_rmeta().contains(&lib.to_string_lossy())
+                && lib.metadata().is_ok_and(|m| m.len() == 0)
+            {
                 // Empty files will cause get_metadata_section to fail. Rmeta
                 // files can be empty, for example with binaries (which can
                 // often appear with `cargo check` when checking a library as
@@ -754,11 +787,22 @@ impl<'a> CrateLocator<'a> {
         for loc in &self.exact_paths {
             let loc_canon = loc.canonicalized();
             let loc_orig = loc.original();
-            if !loc_canon.exists() {
-                return Err(CrateError::ExternLocationNotExist(self.crate_name, loc_orig.clone()));
-            }
-            if !loc_orig.is_file() {
-                return Err(CrateError::ExternLocationNotFile(self.crate_name, loc_orig.clone()));
+            let in_mem_rmeta = rustc_jit_hooks::mem_rmeta().is_enabled()
+                && (rustc_jit_hooks::mem_rmeta().contains(&loc_orig.to_string_lossy())
+                    || rustc_jit_hooks::mem_rmeta().contains(&loc_canon.to_string_lossy()));
+            if !in_mem_rmeta {
+                if !loc_canon.exists() {
+                    return Err(CrateError::ExternLocationNotExist(
+                        self.crate_name,
+                        loc_orig.clone(),
+                    ));
+                }
+                if !loc_orig.is_file() {
+                    return Err(CrateError::ExternLocationNotFile(
+                        self.crate_name,
+                        loc_orig.clone(),
+                    ));
+                }
             }
             // Note to take care and match against the non-canonicalized name:
             // some systems save build artifacts into content-addressed stores
@@ -822,8 +866,55 @@ fn get_metadata_section<'p>(
     cfg_version: &'static str,
     crate_name: Option<Symbol>,
 ) -> Result<MetadataBlob, MetadataError<'p>> {
+    let mem_enabled = rustc_jit_hooks::mem_rmeta().is_enabled();
+    if flavor == CrateFlavor::Rmeta && mem_enabled {
+        let key = filename.to_string_lossy();
+        if let Some(mem_bytes) = rustc_jit_hooks::mem_rmeta().load(&key) {
+            let owned = slice_owned(mem_bytes, |b| &**b);
+            let Ok(blob) = MetadataBlob::new(owned) else {
+                return Err(MetadataError::LoadFailure(format!(
+                    "corrupt in-memory metadata encountered for {}",
+                    filename.display()
+                )));
+            };
+            return match blob.check_compatibility(cfg_version) {
+                Ok(()) => Ok(blob),
+                Err(None) => Err(MetadataError::LoadFailure(format!(
+                    "invalid in-memory metadata version found: {}",
+                    filename.display()
+                ))),
+                Err(Some(found_version)) => Err(MetadataError::VersionMismatch {
+                    expected_version: rustc_version(cfg_version),
+                    found_version,
+                }),
+            };
+        }
+    }
     if !filename.exists() {
         return Err(MetadataError::NotPresent(filename));
+    }
+    let cache_key = if mem_enabled && matches!(flavor, CrateFlavor::Rlib | CrateFlavor::Dylib) {
+        std::fs::metadata(filename).ok().map(|m| {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("blob::{flavor:?}::{}::{}::{mtime_ns}", filename.display(), m.len())
+        })
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key
+        && let Some(mem_bytes) = rustc_jit_hooks::mem_rmeta().load(key)
+    {
+        let owned = slice_owned(mem_bytes, |b| &**b);
+        if let Ok(blob) = MetadataBlob::new(owned)
+            && blob.check_compatibility(cfg_version).is_ok()
+        {
+            return Ok(blob);
+        }
     }
     let raw_bytes = match flavor {
         CrateFlavor::Rlib => {
@@ -909,6 +1000,9 @@ fn get_metadata_section<'p>(
         }
         CrateFlavor::Rmeta => get_rmeta_metadata_section(filename)?,
     };
+    if let Some(ref key) = cache_key {
+        rustc_jit_hooks::mem_rmeta().store_blob_unhashed(key, std::sync::Arc::from(&*raw_bytes));
+    }
     let Ok(blob) = MetadataBlob::new(raw_bytes) else {
         return Err(MetadataError::LoadFailure(format!(
             "corrupt metadata encountered in {}",

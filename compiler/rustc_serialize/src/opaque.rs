@@ -32,6 +32,11 @@ const BUF_SIZE: usize = 64 * 1024;
 ///
 /// The `'a` lifetime is the borrow of the optional flush strategy (see
 /// `flush_strategy`); it is unused (`'static`) for encoders created without one.
+enum EncoderSink {
+    File(File),
+    Memory { data: Vec<u8>, on_finish: Option<Box<dyn FnOnce(Vec<u8>) + Send>> },
+}
+
 pub struct FileEncoder<'a> {
     // The input buffer. For adequate performance, we need to be able to write
     // directly to the unwritten region of the buffer, without calling copy_from_slice.
@@ -41,7 +46,7 @@ pub struct FileEncoder<'a> {
     buf: Box<[u8; BUF_SIZE]>,
     buffered: usize,
     flushed: usize,
-    file: File,
+    sink: EncoderSink,
     // This is used to implement delayed error handling, as described in the
     // comment on `trait Encoder`.
     res: Result<(), io::Error>,
@@ -64,12 +69,29 @@ impl<'a> FileEncoder<'a> {
             path: path.as_ref().into(),
             buffered: 0,
             flushed: 0,
-            file,
+            sink: EncoderSink::File(file),
             res: Ok(()),
             flush_strategy: None,
             #[cfg(debug_assertions)]
             finished: false,
         })
+    }
+
+    pub fn new_memory<P: AsRef<Path>>(
+        path: P,
+        on_finish: Option<Box<dyn FnOnce(Vec<u8>) + Send>>,
+    ) -> Self {
+        FileEncoder {
+            buf: vec![0u8; BUF_SIZE].into_boxed_slice().try_into().unwrap(),
+            path: path.as_ref().into(),
+            buffered: 0,
+            flushed: 0,
+            sink: EncoderSink::Memory { data: Vec::with_capacity(BUF_SIZE), on_finish },
+            res: Ok(()),
+            flush_strategy: None,
+            #[cfg(debug_assertions)]
+            finished: false,
+        }
     }
 
     pub fn with_flush_strategy<P: AsRef<Path>>(
@@ -97,7 +119,14 @@ impl<'a> FileEncoder<'a> {
             self.finished = false;
         }
         if self.res.is_ok() {
-            self.res = self.file.write_all(&self.buf[..self.buffered]);
+            match &mut self.sink {
+                EncoderSink::File(file) => {
+                    self.res = file.write_all(&self.buf[..self.buffered]);
+                }
+                EncoderSink::Memory { data, .. } => {
+                    data.extend_from_slice(&self.buf[..self.buffered]);
+                }
+            }
         }
         self.flushed += self.buffered;
         if let Some(f) = &mut self.flush_strategy {
@@ -108,7 +137,10 @@ impl<'a> FileEncoder<'a> {
 
     #[inline]
     pub fn file(&self) -> &File {
-        &self.file
+        match &self.sink {
+            EncoderSink::File(file) => file,
+            EncoderSink::Memory { .. } => panic!("file() called on in-memory FileEncoder"),
+        }
     }
 
     #[inline]
@@ -131,7 +163,14 @@ impl<'a> FileEncoder<'a> {
             self.buffered += buf.len();
         } else {
             if self.res.is_ok() {
-                self.res = self.file.write_all(buf);
+                match &mut self.sink {
+                    EncoderSink::File(file) => {
+                        self.res = file.write_all(buf);
+                    }
+                    EncoderSink::Memory { data, .. } => {
+                        data.extend_from_slice(buf);
+                    }
+                }
                 if let Some(f) = &mut self.flush_strategy {
                     f(buf);
                 }
@@ -211,6 +250,11 @@ impl<'a> FileEncoder<'a> {
         #[cfg(debug_assertions)]
         {
             self.finished = true;
+        }
+        if let EncoderSink::Memory { data, on_finish } = &mut self.sink
+            && let Some(cb) = on_finish.take()
+        {
+            cb(std::mem::take(data));
         }
         match std::mem::replace(&mut self.res, Ok(())) {
             Ok(()) => Ok(self.position()),

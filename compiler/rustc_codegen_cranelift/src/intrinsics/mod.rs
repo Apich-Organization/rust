@@ -54,12 +54,26 @@ fn report_atomic_type_validation_error<'tcx>(
     fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
 }
 
+pub(crate) fn is_supported_direct_simd(layout: TyAndLayout<'_>) -> bool {
+    !matches!(layout.backend_repr, BackendRepr::SimdVector { .. })
+        || (layout.size.bits() <= 128 && layout.size.bytes().is_power_of_two())
+}
+
 pub(crate) fn clif_vector_type<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> Type {
     let (element, count) = match layout.backend_repr {
         BackendRepr::SimdVector { element, count } => (element, count),
         _ => unreachable!(),
     };
 
+    if count.as_u32().is_power_of_two()
+        && let Some(vec_ty) = scalar_to_clif_type(tcx, element).by(count.as_u32())
+        && vec_ty.bits() <= 128
+    {
+        return vec_ty;
+    }
+    if layout.size.bits() <= 128 && layout.size.bytes().is_power_of_two() {
+        return types::I8.by(layout.size.bytes() as u32).unwrap();
+    }
     scalar_to_clif_type(tcx, element).by(count.as_u32()).unwrap()
 }
 
@@ -228,11 +242,19 @@ fn simd_reduce_bool<'tcx>(
     let (lane_count, _lane_ty) = val.layout().ty.simd_size_and_type(fx.tcx);
     assert!(ret.layout().ty.is_bool());
 
-    let res_val = val.value_lane(fx, 0).load_scalar(fx);
-    let mut res_val = fx.bcx.ins().band_imm_u(res_val, 1); // mask to boolean
+    let mask_to_bool = |fx: &mut FunctionCx<'_, '_, '_>, v: Value| -> Value {
+        let v_i8 = if fx.bcx.func.dfg.value_type(v) == types::I128 {
+            fx.bcx.ins().ireduce(types::I8, v)
+        } else {
+            v
+        };
+        fx.bcx.ins().band_imm_u(v_i8, 1)
+    };
+    let lane0 = val.value_lane(fx, 0).load_scalar(fx);
+    let mut res_val = mask_to_bool(fx, lane0);
     for lane_idx in 1..lane_count {
-        let lane = val.value_lane(fx, lane_idx).load_scalar(fx);
-        let lane = fx.bcx.ins().band_imm_u(lane, 1); // mask to boolean
+        let lane_val = val.value_lane(fx, lane_idx).load_scalar(fx);
+        let lane = mask_to_bool(fx, lane_val);
         res_val = f(fx, res_val, lane);
     }
     let res_val = if fx.bcx.func.dfg.value_type(res_val) != types::I8 {
@@ -1411,11 +1433,35 @@ fn codegen_regular_intrinsic_call<'tcx>(
             if cfg!(not(feature = "unwinding"))
                 || fx.tcx.sess.panic_strategy() == PanicStrategy::Abort
             {
-                fx.bcx.ins().call_indirect(f_sig, f, &[data]);
+                let is_jit_mode = fx
+                    .tcx
+                    .sess
+                    .opts
+                    .cg
+                    .llvm_args
+                    .iter()
+                    .any(|a| a == "jit-mode" || a == "jit-lazy-mode");
+                if is_jit_mode && fx.tcx.sess.panic_strategy() != PanicStrategy::Abort {
+                    let caught = fx.lib_call(
+                        "__cargo_jit_try",
+                        vec![
+                            AbiParam::new(pointer_ty(fx.tcx)),
+                            AbiParam::new(pointer_ty(fx.tcx)),
+                            AbiParam::new(pointer_ty(fx.tcx)),
+                        ],
+                        vec![AbiParam::new(types::I8)],
+                        &[f, data, catch_fn],
+                    )[0];
+                    let layout = fx.layout_of(fx.tcx.types.bool);
+                    let ret_val = CValue::by_val(caught, layout);
+                    ret.write_cvalue(fx, ret_val);
+                } else {
+                    fx.bcx.ins().call_indirect(f_sig, f, &[data]);
 
-                let layout = fx.layout_of(fx.tcx.types.bool);
-                let ret_val = CValue::by_val(fx.bcx.ins().iconst(types::I8, 0), layout);
-                ret.write_cvalue(fx, ret_val);
+                    let layout = fx.layout_of(fx.tcx.types.bool);
+                    let ret_val = CValue::by_val(fx.bcx.ins().iconst(types::I8, 0), layout);
+                    ret.write_cvalue(fx, ret_val);
+                }
 
                 fx.bcx.ins().jump(ret_block, &[]);
             } else {

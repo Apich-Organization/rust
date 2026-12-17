@@ -1,0 +1,8 @@
+[package]
+name = "cargo-jit-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cargo-jit-proto = { path = "../cargo-jit-proto" }

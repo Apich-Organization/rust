@@ -1514,6 +1514,87 @@ fn collect_roots(tcx: TyCtxt<'_>, mode: MonoItemCollectionStrategy) -> Vec<MonoI
         }
     }
 
+    if std::env::var("CARGO_JIT_RESIDENT").as_deref() == Ok("1")
+        && std::env::var("CARGO_JIT_TEST_MODE").as_deref() == Ok("1")
+        && std::env::var("CARGO_JIT_EMIT_LIB").as_deref() != Ok("1")
+    {
+        let filter = std::env::var("CARGO_JIT_TEST_FILTER").ok().filter(|s| !s.is_empty());
+        let test_args_env = std::env::var("CARGO_JIT_TEST_ARGS").unwrap_or_default();
+        let test_args: Vec<&str> = test_args_env.split('\n').filter(|s| !s.is_empty()).collect();
+        let exact = test_args.iter().any(|&a| a == "--exact");
+        let run_ignored_only = test_args.iter().any(|&a| a == "--ignored");
+        let dirty_set: Option<rustc_data_structures::fx::FxHashSet<String>> =
+            if std::env::var("CARGO_JIT_PRECISION_DEPGRAPH").as_deref() == Ok("1") {
+                rustc_jit_hooks::dep_tests()
+                    .get_dirty_tests()
+                    .map(|list| list.into_iter().collect())
+            } else {
+                None
+            };
+        let include_ignored = std::env::var("CARGO_JIT_INCLUDE_IGNORED").as_deref() == Ok("1")
+            || test_args.iter().any(|&a| a == "--include-ignored");
+        for local_def_id in tcx.hir_body_owners() {
+            let def_id = local_def_id.to_def_id();
+            #[allow(deprecated)]
+            let attrs = tcx.get_all_attrs(def_id);
+            let is_ignored = attrs.iter().any(|a| {
+                a.has_name(rustc_span::sym::ignore)
+                    || matches!(
+                        a,
+                        rustc_hir::Attribute::Parsed(rustc_attr_ir::AttributeKind::Ignore { .. })
+                    )
+            });
+            let mut marker_name: Option<&str> = None;
+            let mut has_test_attr = false;
+            for a in attrs {
+                if let rustc_hir::Attribute::Parsed(
+                    rustc_attr_ir::AttributeKind::RustcTestMarker(sym_name),
+                ) = a
+                {
+                    has_test_attr = true;
+                    marker_name = Some(sym_name.as_str());
+                    break;
+                }
+                if a.has_name(rustc_span::sym::test) {
+                    has_test_attr = true;
+                }
+            }
+            let ignored_ok =
+                if run_ignored_only { is_ignored } else { !is_ignored || include_ignored };
+            let is_test = matches!(tcx.def_kind(def_id), DefKind::Fn)
+                && !tcx.generics_of(def_id).requires_monomorphization(tcx)
+                && ignored_ok
+                && has_test_attr;
+            if !is_test {
+                continue;
+            }
+            let path = tcx.def_path_str(def_id);
+            if let Some(ref f) = filter {
+                let display_name = marker_name.unwrap_or(&path);
+                let matches = if exact {
+                    display_name == f.as_str() || path == *f
+                } else {
+                    display_name.contains(f.as_str()) || path.contains(f.as_str())
+                };
+                if !matches {
+                    continue;
+                }
+            }
+            if let Some(ref dirty) = dirty_set
+                && !dirty.contains(&path)
+            {
+                continue;
+            }
+            roots.push(dummy_spanned(MonoItem::Fn(Instance::mono(tcx, def_id))));
+        }
+        return roots
+            .into_iter()
+            .filter_map(|Spanned { node: mono_item, .. }| {
+                mono_item.is_instantiable(tcx).then_some(mono_item)
+            })
+            .collect();
+    }
+
     {
         let entry_fn = tcx.entry_fn(());
 
@@ -1919,6 +2000,11 @@ pub(crate) fn collect_crate_mono_items<'tcx>(
 ) -> (Vec<MonoItem<'tcx>>, UsageMap<'tcx>) {
     let _prof_timer = tcx.prof.generic_activity("monomorphization_collector");
 
+    if tcx.sess.opts.unstable_opts.jit_polymorphic {
+        let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+        let _claimed = rustc_jit_hooks::poly_mir().notify_collect(crate_name.as_str());
+    }
+
     let roots = tcx
         .sess
         .time("monomorphization_collector_root_collections", || collect_roots(tcx, strategy));
@@ -1943,6 +2029,22 @@ pub(crate) fn collect_crate_mono_items<'tcx>(
     let mono_items = tcx.with_stable_hashing_context(move |mut hcx| {
         state.visited.into_inner().into_sorted(&mut hcx, true)
     });
+
+    if tcx.sess.opts.unstable_opts.jit_polymorphic {
+        for item in &mono_items {
+            if let MonoItem::Fn(inst) = item
+                && inst.def_id().is_local()
+                && !inst.args.is_empty()
+            {
+                let attrs = tcx.codegen_fn_attrs(inst.def_id());
+                if matches!(attrs.inline, rustc_attr_ir::InlineAttr::Always) {
+                    rustc_jit_hooks::poly_mir().record_fallback();
+                } else {
+                    rustc_jit_hooks::poly_mir().record_intercepted();
+                }
+            }
+        }
+    }
 
     if tcx
         .sess

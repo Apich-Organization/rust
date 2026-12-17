@@ -860,7 +860,36 @@ pub fn args() -> Args {
 /// ```
 #[stable(feature = "env", since = "1.0.0")]
 pub fn args_os() -> ArgsOs {
+    let guard = CARGO_JIT_ARGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref overridden) = *guard {
+        return ArgsOs { inner: sys::args::Args::new(overridden.clone()) };
+    }
     ArgsOs { inner: sys::args::args() }
+}
+
+static CARGO_JIT_ARGS: crate::sync::Mutex<Option<crate::vec::Vec<OsString>>> =
+    crate::sync::Mutex::new(None);
+
+#[cfg(not(test))]
+#[doc(hidden)]
+#[unsafe(no_mangle)]
+#[unstable(feature = "cargo_jit_internal", issue = "none")]
+#[allow(unreachable_pub)]
+pub unsafe extern "C" fn __cargo_jit_set_args(argc: usize, argv: *const *const core::ffi::c_char) {
+    let mut guard = CARGO_JIT_ARGS.lock().unwrap_or_else(|e| e.into_inner());
+    if argv.is_null() {
+        *guard = None;
+        return;
+    }
+    let mut out = crate::vec::Vec::with_capacity(argc);
+    for i in 0..argc {
+        let ptr = unsafe { *argv.add(i) };
+        if !ptr.is_null() {
+            let s = unsafe { crate::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            out.push(OsString::from(s));
+        }
+    }
+    *guard = Some(out);
 }
 
 #[stable(feature = "env_unimpl_send_sync", since = "1.26.0")]

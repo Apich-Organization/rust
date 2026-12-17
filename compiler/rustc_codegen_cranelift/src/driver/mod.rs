@@ -12,6 +12,8 @@ use crate::prelude::*;
 
 pub(crate) mod aot;
 #[cfg(feature = "jit")]
+pub(crate) mod cargo_jit;
+#[cfg(feature = "jit")]
 pub(crate) mod jit;
 
 fn predefine_mono_items<'tcx>(

@@ -2,12 +2,16 @@ use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
 
-/// A trivial wrapper for [`memmap2::Mmap`] (or `Vec<u8>` on WASM).
-#[cfg(not(any(miri, target_arch = "wasm32")))]
-pub struct Mmap(memmap2::Mmap);
+enum MmapInner {
+    #[cfg(not(any(miri, target_arch = "wasm32")))]
+    File(memmap2::Mmap),
+    #[cfg(any(miri, target_arch = "wasm32"))]
+    Vec(Vec<u8>),
+    Mem(std::sync::Arc<[u8]>),
+}
 
-#[cfg(any(miri, target_arch = "wasm32"))]
-pub struct Mmap(Vec<u8>);
+/// A trivial wrapper for [`memmap2::Mmap`] (or `Vec<u8>` on WASM / in-memory `Arc<[u8]>`).
+pub struct Mmap(MmapInner);
 
 #[cfg(not(any(miri, target_arch = "wasm32")))]
 impl Mmap {
@@ -25,7 +29,9 @@ impl Mmap {
         // For more details see https://github.com/rust-lang/rust/issues/122262
         //
         // SAFETY: The caller must ensure that this is safe.
-        unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file).map(Mmap) }
+        unsafe {
+            memmap2::MmapOptions::new().map_copy_read_only(&file).map(MmapInner::File).map(Mmap)
+        }
     }
 }
 
@@ -37,7 +43,14 @@ impl Mmap {
 
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
-        Ok(Mmap(data))
+        Ok(Mmap(MmapInner::Vec(data)))
+    }
+}
+
+impl Mmap {
+    #[inline]
+    pub fn from_arc(data: std::sync::Arc<[u8]>) -> Self {
+        Mmap(MmapInner::Mem(data))
     }
 }
 
@@ -46,13 +59,19 @@ impl Deref for Mmap {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            #[cfg(not(any(miri, target_arch = "wasm32")))]
+            MmapInner::File(m) => m,
+            #[cfg(any(miri, target_arch = "wasm32"))]
+            MmapInner::Vec(v) => v,
+            MmapInner::Mem(a) => a,
+        }
     }
 }
 
 impl AsRef<[u8]> for Mmap {
     fn as_ref(&self) -> &[u8] {
-        &self.0
+        &**self
     }
 }
 
@@ -78,7 +97,7 @@ impl MmapMut {
     #[inline]
     pub fn make_read_only(self) -> std::io::Result<Mmap> {
         let mmap = self.0.make_read_only()?;
-        Ok(Mmap(mmap))
+        Ok(Mmap(MmapInner::File(mmap)))
     }
 }
 
@@ -97,7 +116,7 @@ impl MmapMut {
 
     #[inline]
     pub fn make_read_only(self) -> std::io::Result<Mmap> {
-        Ok(Mmap(self.0))
+        Ok(Mmap(MmapInner::Vec(self.0)))
     }
 }
 

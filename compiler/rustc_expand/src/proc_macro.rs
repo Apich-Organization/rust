@@ -30,6 +30,59 @@ fn record_expand_proc_macro<'a>(
     })
 }
 
+fn try_cached_proc_macro<E, F>(
+    ecx: &mut ExtCtxt<'_>,
+    macro_kind: u64,
+    key_material: &str,
+    span: Span,
+    compute: F,
+) -> Result<TokenStream, E>
+where
+    F: FnOnce(&mut ExtCtxt<'_>) -> Result<TokenStream, E>,
+{
+    let meta_tag = format!("{:?}:{}", ecx.sess.edition(), ecx.ecfg.crate_name);
+    let meta_hash = rustc_jit_hooks::fnv1a_64(meta_tag.as_bytes());
+    let token_hash = rustc_jit_hooks::fnv1a_64(key_material.as_bytes());
+    if let Some(cached) = rustc_jit_hooks::proc_macro_cache().get(macro_kind, meta_hash, token_hash)
+        && let Ok(src) = std::str::from_utf8(&cached)
+    {
+        let filename = rustc_span::FileName::macro_expansion_source_code(src);
+        match rustc_parse::source_str_to_stream(
+            &ecx.sess.psess,
+            filename,
+            src.to_owned(),
+            Some(span),
+        ) {
+            Ok(ts) => return Ok(ts),
+            Err(diags) => {
+                for d in diags {
+                    d.cancel();
+                }
+            }
+        }
+    }
+    let env_deps_before = ecx.sess.env_depinfo.borrow().len();
+    let file_deps_before = ecx.sess.file_depinfo.borrow().len();
+    let errs_before = ecx.dcx().err_count();
+    let out = compute(ecx)?;
+    let env_deps_after = ecx.sess.env_depinfo.borrow().len();
+    let file_deps_after = ecx.sess.file_depinfo.borrow().len();
+    let errs_after = ecx.dcx().err_count();
+    if env_deps_after == env_deps_before
+        && file_deps_after == file_deps_before
+        && errs_after == errs_before
+    {
+        let rendered = rustc_ast_pretty::pprust::tts_to_string(&out);
+        rustc_jit_hooks::proc_macro_cache().insert(
+            macro_kind,
+            meta_hash,
+            token_hash,
+            std::sync::Arc::from(rendered.into_bytes()),
+        );
+    }
+    Ok(out)
+}
+
 pub struct BangProcMacro {
     pub client: pm::bridge::client::Client,
 }
@@ -45,6 +98,24 @@ impl base::BangProcMacro for BangProcMacro {
 
         let proc_macro_backtrace = ecx.ecfg.proc_macro_backtrace;
         let strategy = exec_strategy(ecx.sess);
+        if ecx.sess.opts.unstable_opts.jit_proc_macro_cache
+            && std::env::var("CARGO_JIT_UNSAFE_PROCMACRO_CACHE").as_deref() == Ok("1")
+        {
+            let input_str = rustc_ast_pretty::pprust::tts_to_string(&input);
+            let descr = ecx.expansion_descr();
+            let key = format!("{}:{descr}:{}:{input_str}", descr.len(), input_str.len());
+            return try_cached_proc_macro(ecx, 1, &key, span, |ecx| {
+                let server = proc_macro_server::Rustc::new(ecx);
+                self.client.run1(&strategy, server, input, proc_macro_backtrace).map_err(|e| {
+                    ecx.dcx().emit_err(diagnostics::ProcMacroPanicked {
+                        span,
+                        message: e
+                            .into_string()
+                            .map(|message| diagnostics::ProcMacroPanickedHelp { message }),
+                    })
+                })
+            });
+        }
         let server = proc_macro_server::Rustc::new(ecx);
         self.client.run1(&strategy, server, input, proc_macro_backtrace).map_err(|e| {
             ecx.dcx().emit_err(diagnostics::ProcMacroPanicked {
@@ -73,6 +144,27 @@ impl base::AttrProcMacro for AttrProcMacro {
 
         let proc_macro_backtrace = ecx.ecfg.proc_macro_backtrace;
         let strategy = exec_strategy(ecx.sess);
+        if ecx.sess.opts.unstable_opts.jit_proc_macro_cache
+            && std::env::var("CARGO_JIT_UNSAFE_PROCMACRO_CACHE").as_deref() == Ok("1")
+        {
+            let ann = rustc_ast_pretty::pprust::tts_to_string(&annotation);
+            let item = rustc_ast_pretty::pprust::tts_to_string(&annotated);
+            let descr = ecx.expansion_descr();
+            let key = format!("{}:{descr}:{}:{ann}:{}:{item}", descr.len(), ann.len(), item.len());
+            return try_cached_proc_macro(ecx, 2, &key, span, |ecx| {
+                let server = proc_macro_server::Rustc::new(ecx);
+                self.client
+                    .run2(&strategy, server, annotation, annotated, proc_macro_backtrace)
+                    .map_err(|e| {
+                        ecx.dcx().emit_err(diagnostics::CustomAttributePanicked {
+                            span,
+                            message: e.into_string().map(|message| {
+                                diagnostics::CustomAttributePanickedHelp { message }
+                            }),
+                        })
+                    })
+            });
+        }
         let server = proc_macro_server::Rustc::new(ecx);
         self.client.run2(&strategy, server, annotation, annotated, proc_macro_backtrace).map_err(
             |e| {
@@ -114,6 +206,17 @@ impl MultiItemModifier for DeriveProcMacro {
             && ecx.sess.opts.unstable_opts.cache_proc_macros
         {
             (*EXPAND_DERIVE_MACRO_CACHED)(invoc_id, input, ecx, self.client)
+        } else if ecx.sess.opts.unstable_opts.jit_proc_macro_cache
+            && std::env::var("CARGO_JIT_UNSAFE_PROCMACRO_CACHE").as_deref() == Ok("1")
+        {
+            let key = format!(
+                "{:?}:{}",
+                ecx.expansion_descr(),
+                rustc_ast_pretty::pprust::tts_to_string(&input)
+            );
+            try_cached_proc_macro(ecx, 3, &key, span, |ecx| {
+                expand_derive_macro(invoc_id, input, ecx, self.client)
+            })
         } else {
             expand_derive_macro(invoc_id, input, ecx, self.client)
         };

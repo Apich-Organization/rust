@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "cargo-jit-proto",
+    "cargo-jit-client",
+    "jit-rt",
+    "jit-engine",
+    "jit-sandbox",
+    "jit-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+cranelift-codegen = "0.135.0"
+cranelift-frontend = "0.135.0"
+cranelift-jit = "0.135.0"
+cranelift-module = "0.135.0"

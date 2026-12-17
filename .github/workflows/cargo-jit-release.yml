@@ -1,0 +1,207 @@
+name: cargo-jit Release
+
+on:
+  push:
+    tags: ['cargo-jit-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Archive version, for example v0.1.0 (manual builds only upload artifacts)
+        default: v0.1.0
+        required: true
+      cargo_ref:
+        description: Cargo fork commit, tag or branch (defaults to the configured ref or matching release tag)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-jit-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      cargo_sha: ${{ steps.revision.outputs.sha }}
+    steps:
+      - id: version
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
+        run: |
+          version="${MANUAL_VERSION:-${GITHUB_REF_NAME#cargo-jit-}}"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Resolve the Cargo fork once for all native builds
+        uses: actions/checkout@v4
+        with:
+          repository: Apich-Organization/cargo
+          ref: ${{ inputs.cargo_ref || vars.CARGO_JIT_CARGO_REF || format('cargo-jit-{0}', steps.version.outputs.version) }}
+          token: ${{ secrets.CARGO_FORK_TOKEN || github.token }}
+          persist-credentials: false
+      - id: revision
+        run: |
+          test -s src/ops/cargo_jit.rs
+          test -s src/ops/cargo_jit/compile.rs
+          test -s src/bin/cargo/commands/jit.rs
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Apich-Organization/cargo
+          ref: ${{ needs.prepare.outputs.cargo_sha }}
+          token: ${{ secrets.CARGO_FORK_TOKEN || github.token }}
+          path: cargo-fork
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check host and test daemon
+        run: |
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$TARGET"
+          python cargo-jit/scripts/test_package.py
+          cargo test --locked --manifest-path cargo-jit/Cargo.toml --workspace
+      - name: Build native client and daemon
+        run: |
+          cargo build --locked --manifest-path cargo-fork/Cargo.toml --release --bin cargo --target-dir build/jit-client
+          # Cargo's package version differs from its public toolchain version.
+          # Fail before bootstrapping if the selected fork is on another line.
+          series="$(cut -d. -f1,2 src/version)"
+          client=build/jit-client/release/cargo
+          if [[ "$TARGET" == *windows* ]]; then client+=.exe; fi
+          version="$("$client" --version)"
+          if [[ "$version" != "cargo $series."* ]]; then
+            echo "Expected Cargo $series.x, got $version" >&2
+            exit 1
+          fi
+          "$client" jit --help
+          cargo build --locked --manifest-path cargo-jit/Cargo.toml --release --bin jit-daemon
+      - uses: actions/cache@v4
+        with:
+          path: build/cache
+          key: ${{ matrix.target }}-stage0-llvm-${{ hashFiles('src/stage0') }}
+      - name: Build matching rustc, std and Cranelift backend
+        run: |
+          cat > bootstrap.toml <<'EOF'
+          profile = "dist"
+          change-id = "ignore"
+
+          [build]
+          docs = false
+          extended = false
+          optimized-compiler-builtins = false
+
+          [llvm]
+          download-ci-llvm = true
+
+          [rust]
+          channel = "nightly"
+          codegen-backends = ["llvm", "cranelift"]
+          llvm-bitcode-linker = false
+          lld = true
+          debug = false
+          EOF
+          python x.py build --stage 1 library compiler/rustc
+      - name: Test native workers, DAG and background compilation
+        run: |
+          sysroot="$PWD/build/$TARGET/stage1"
+          exe=
+          export RUSTC="$sysroot/bin/rustc"
+          tests=(native dag dag_resident dag_barrier cold_link background relocations)
+          if [[ "$TARGET" == *windows* ]]; then
+            exe=.exe
+            export RUSTC="$(cygpath -w "$sysroot/bin/rustc.exe")"
+            export PATH="$sysroot/bin:$sysroot/lib/rustlib/$TARGET/lib:$PATH"
+          fi
+          client="build/jit-client/release/cargo$exe"
+          daemon="cargo-jit/target/release/jit-daemon$exe"
+          for test in "${tests[@]}"; do
+            python "cargo-jit/scripts/$test.py" "$client" "$daemon"
+          done
+          python cargo-jit/scripts/smoke.py "$client" "$daemon" --resident
+          CARGO_JIT_DAG=1 python cargo-jit/scripts/smoke.py "$client" "$daemon" --resident
+      - name: Package and execute the archived toolchain
+        run: |
+          ext=tar.gz
+          exe=
+          if [[ "$TARGET" == *windows* ]]; then
+            ext=zip
+            exe=.exe
+          fi
+          python cargo-jit/scripts/package-release.py \
+            --version "$VERSION" --target "$TARGET" \
+            --sysroot-dir "build/$TARGET/stage1" \
+            --jit-target-dir cargo-jit/target \
+            --cargo-bin "build/jit-client/release/cargo$exe" \
+            --out-dir dist/cargo-jit
+          python cargo-jit/scripts/verify-release.py "dist/cargo-jit/cargo-jit-$VERSION-$TARGET.$ext"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-jit-${{ matrix.target }}
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/cargo-jit/*.tar.gz
+            dist/cargo-jit/*.zip
+            dist/cargo-jit/*.sha256
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cargo-jit-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify the complete release set
+        working-directory: release-assets
+        run: |
+          sums=(*.sha256)
+          test "${#sums[@]}" -eq 4
+          cat "${sums[@]}" > SHA256SUMS.txt
+          sha256sum --strict --check SHA256SUMS.txt
+      - name: Publish tag release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_SHA: ${{ needs.prepare.outputs.cargo_sha }}
+        working-directory: release-assets
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --generate-notes --notes "Cargo fork commit $CARGO_SHA" \
+            *.tar.gz *.zip SHA256SUMS.txt

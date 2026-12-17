@@ -1,0 +1,18 @@
+[package]
+name = "rustc_jit_driver"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+# tidy-alphabetical-start
+rustc_attr_ir = { path = "../rustc_attr_ir" }
+rustc_data_structures = { path = "../rustc_data_structures" }
+rustc_driver_impl = { path = "../rustc_driver_impl" }
+rustc_errors = { path = "../rustc_errors" }
+rustc_hir = { path = "../rustc_hir" }
+rustc_interface = { path = "../rustc_interface" }
+rustc_jit_hooks = { path = "../rustc_jit_hooks" }
+rustc_jit_poly = { path = "../rustc_jit_poly" }
+rustc_middle = { path = "../rustc_middle" }
+rustc_span = { path = "../rustc_span" }
+# tidy-alphabetical-end

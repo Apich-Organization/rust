@@ -396,6 +396,7 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
             ) {
                 (ty::Int(_), sym::simd_neg) => fx.bcx.ins().ineg(lane),
                 (ty::Float(FloatTy::F16), sym::simd_neg) => codegen_f16_f128::neg_f16(fx, lane),
+                (ty::Float(FloatTy::F128), sym::simd_neg) => codegen_f16_f128::neg_f128(fx, lane),
                 (ty::Float(_), sym::simd_neg) => fx.bcx.ins().fneg(lane),
 
                 (ty::Uint(ty::UintTy::U8) | ty::Int(ty::IntTy::I8), sym::simd_bswap) => lane,
@@ -431,15 +432,57 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                         (ty::Uint(_), sym::simd_add) => fx.bcx.ins().iadd(x_lane, y_lane),
                         (ty::Uint(_), sym::simd_sub) => fx.bcx.ins().isub(x_lane, y_lane),
                         (ty::Uint(_), sym::simd_mul) => fx.bcx.ins().imul(x_lane, y_lane),
+                        (ty::Uint(ty::UintTy::U128), sym::simd_div) => fx.lib_call(
+                            "__udivti3",
+                            vec![AbiParam::new(types::I128), AbiParam::new(types::I128)],
+                            vec![AbiParam::new(types::I128)],
+                            &[x_lane, y_lane],
+                        )[0],
                         (ty::Uint(_), sym::simd_div) => fx.bcx.ins().udiv(x_lane, y_lane),
+                        (ty::Uint(ty::UintTy::U128), sym::simd_rem) => fx.lib_call(
+                            "__umodti3",
+                            vec![AbiParam::new(types::I128), AbiParam::new(types::I128)],
+                            vec![AbiParam::new(types::I128)],
+                            &[x_lane, y_lane],
+                        )[0],
                         (ty::Uint(_), sym::simd_rem) => fx.bcx.ins().urem(x_lane, y_lane),
 
                         (ty::Int(_), sym::simd_add) => fx.bcx.ins().iadd(x_lane, y_lane),
                         (ty::Int(_), sym::simd_sub) => fx.bcx.ins().isub(x_lane, y_lane),
                         (ty::Int(_), sym::simd_mul) => fx.bcx.ins().imul(x_lane, y_lane),
+                        (ty::Int(ty::IntTy::I128), sym::simd_div) => fx.lib_call(
+                            "__divti3",
+                            vec![AbiParam::new(types::I128), AbiParam::new(types::I128)],
+                            vec![AbiParam::new(types::I128)],
+                            &[x_lane, y_lane],
+                        )[0],
                         (ty::Int(_), sym::simd_div) => fx.bcx.ins().sdiv(x_lane, y_lane),
+                        (ty::Int(ty::IntTy::I128), sym::simd_rem) => fx.lib_call(
+                            "__modti3",
+                            vec![AbiParam::new(types::I128), AbiParam::new(types::I128)],
+                            vec![AbiParam::new(types::I128)],
+                            &[x_lane, y_lane],
+                        )[0],
                         (ty::Int(_), sym::simd_rem) => fx.bcx.ins().srem(x_lane, y_lane),
 
+                        (ty::Float(FloatTy::F128), sym::simd_add) => {
+                            codegen_f16_f128::codegen_f128_binop(fx, BinOp::Add, x_lane, y_lane)
+                        }
+                        (ty::Float(FloatTy::F128), sym::simd_sub) => {
+                            codegen_f16_f128::codegen_f128_binop(fx, BinOp::Sub, x_lane, y_lane)
+                        }
+                        (ty::Float(FloatTy::F128), sym::simd_mul) => {
+                            codegen_f16_f128::codegen_f128_binop(fx, BinOp::Mul, x_lane, y_lane)
+                        }
+                        (ty::Float(FloatTy::F128), sym::simd_div) => {
+                            codegen_f16_f128::codegen_f128_binop(fx, BinOp::Div, x_lane, y_lane)
+                        }
+                        (ty::Float(FloatTy::F128), sym::simd_rem) => fx.lib_call(
+                            "fmodf128",
+                            vec![AbiParam::new(types::F128), AbiParam::new(types::F128)],
+                            vec![AbiParam::new(types::F128)],
+                            &[x_lane, y_lane],
+                        )[0],
                         (ty::Float(_), sym::simd_add) => fx.bcx.ins().fadd(x_lane, y_lane),
                         (ty::Float(_), sym::simd_sub) => fx.bcx.ins().fsub(x_lane, y_lane),
                         (ty::Float(_), sym::simd_mul) => fx.bcx.ins().fmul(x_lane, y_lane),
@@ -508,6 +551,17 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
 
                 let res_lane = if *lane_ty.kind() == ty::Float(FloatTy::F16) {
                     codegen_f16_f128::fma_f16(fx, a_lane, b_lane, c_lane)
+                } else if *lane_ty.kind() == ty::Float(FloatTy::F128) {
+                    fx.lib_call(
+                        "fmaf128",
+                        vec![
+                            AbiParam::new(types::F128),
+                            AbiParam::new(types::F128),
+                            AbiParam::new(types::F128),
+                        ],
+                        vec![AbiParam::new(types::F128)],
+                        &[a_lane, b_lane, c_lane],
+                    )[0]
                 } else {
                     fx.bcx.ins().fma(a_lane, b_lane, c_lane)
                 };
@@ -560,41 +614,51 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
             }
 
             simd_for_each_lane(fx, a, ret, &|fx, lane_ty, _ret_lane_ty, lane| {
-                let lane_ty = match lane_ty.kind() {
+                let clif_lane_ty = match lane_ty.kind() {
                     // f16 is converted to f32 by maybe_with_f16_to_f32.
                     ty::Float(FloatTy::F16) => types::F32,
                     ty::Float(FloatTy::F32) => types::F32,
                     ty::Float(FloatTy::F64) => types::F64,
+                    ty::Float(FloatTy::F128) => types::F128,
                     _ => unreachable!("{:?}", lane_ty),
                 };
 
-                let name = match (intrinsic, lane_ty) {
+                let name = match (intrinsic, clif_lane_ty) {
                     (sym::simd_fsin, types::F32) => "sinf",
                     (sym::simd_fsin, types::F64) => "sin",
+                    (sym::simd_fsin, types::F128) => "sinf128",
                     (sym::simd_fcos, types::F32) => "cosf",
                     (sym::simd_fcos, types::F64) => "cos",
+                    (sym::simd_fcos, types::F128) => "cosf128",
                     (sym::simd_fexp, types::F32) => "expf",
                     (sym::simd_fexp, types::F64) => "exp",
+                    (sym::simd_fexp, types::F128) => "expf128",
                     (sym::simd_fexp2, types::F32) => "exp2f",
                     (sym::simd_fexp2, types::F64) => "exp2",
+                    (sym::simd_fexp2, types::F128) => "exp2f128",
                     (sym::simd_flog, types::F32) => "logf",
                     (sym::simd_flog, types::F64) => "log",
+                    (sym::simd_flog, types::F128) => "logf128",
                     (sym::simd_flog10, types::F32) => "log10f",
                     (sym::simd_flog10, types::F64) => "log10",
+                    (sym::simd_flog10, types::F128) => "log10f128",
                     (sym::simd_flog2, types::F32) => "log2f",
                     (sym::simd_flog2, types::F64) => "log2",
+                    (sym::simd_flog2, types::F128) => "log2f128",
                     (sym::simd_round, types::F32) => "roundf",
                     (sym::simd_round, types::F64) => "round",
+                    (sym::simd_round, types::F128) => "roundf128",
                     (sym::simd_round_ties_even, types::F32) => "rintf",
                     (sym::simd_round_ties_even, types::F64) => "rint",
+                    (sym::simd_round_ties_even, types::F128) => "rintf128",
                     _ => unreachable!("{:?}", intrinsic),
                 };
 
                 codegen_f16_f128::maybe_with_f16_to_f32(fx, lane, |fx, lane| {
                     fx.lib_call(
                         name,
-                        vec![AbiParam::new(lane_ty)],
-                        vec![AbiParam::new(lane_ty)],
+                        vec![AbiParam::new(clif_lane_ty)],
+                        vec![AbiParam::new(clif_lane_ty)],
                         &[lane],
                     )[0]
                 })
@@ -611,6 +675,36 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
 
             simd_for_each_lane(fx, a, ret, &|fx, lane_ty, _ret_lane_ty, lane| {
                 match lane_ty.kind() {
+                    ty::Float(FloatTy::F128) => {
+                        return match intrinsic {
+                            sym::simd_fabs => codegen_f16_f128::abs_f128(fx, lane),
+                            sym::simd_fsqrt => fx.lib_call(
+                                "sqrtf128",
+                                vec![AbiParam::new(types::F128)],
+                                vec![AbiParam::new(types::F128)],
+                                &[lane],
+                            )[0],
+                            sym::simd_ceil => fx.lib_call(
+                                "ceilf128",
+                                vec![AbiParam::new(types::F128)],
+                                vec![AbiParam::new(types::F128)],
+                                &[lane],
+                            )[0],
+                            sym::simd_floor => fx.lib_call(
+                                "floorf128",
+                                vec![AbiParam::new(types::F128)],
+                                vec![AbiParam::new(types::F128)],
+                                &[lane],
+                            )[0],
+                            sym::simd_trunc => fx.lib_call(
+                                "truncf128",
+                                vec![AbiParam::new(types::F128)],
+                                vec![AbiParam::new(types::F128)],
+                                &[lane],
+                            )[0],
+                            _ => unreachable!(),
+                        };
+                    }
                     ty::Float(_) => {}
                     _ => unreachable!("{:?}", lane_ty),
                 }
@@ -637,7 +731,9 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
             }
 
             simd_reduce(fx, v, Some(acc), ret, &|fx, lane_ty, a, b| {
-                if lane_ty.is_floating_point() {
+                if *lane_ty.kind() == ty::Float(FloatTy::F128) {
+                    codegen_f16_f128::codegen_f128_binop(fx, BinOp::Add, a, b)
+                } else if lane_ty.is_floating_point() {
                     codegen_f16_f128::maybe_with_f16_to_f32_pair(fx, a, b, |fx, a, b| {
                         fx.bcx.ins().fadd(a, b)
                     })
@@ -657,7 +753,9 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
             }
 
             simd_reduce(fx, v, None, ret, &|fx, lane_ty, a, b| {
-                if lane_ty.is_floating_point() {
+                if *lane_ty.kind() == ty::Float(FloatTy::F128) {
+                    codegen_f16_f128::codegen_f128_binop(fx, BinOp::Add, a, b)
+                } else if lane_ty.is_floating_point() {
                     codegen_f16_f128::maybe_with_f16_to_f32_pair(fx, a, b, |fx, a, b| {
                         fx.bcx.ins().fadd(a, b)
                     })
@@ -678,7 +776,9 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
             }
 
             simd_reduce(fx, v, Some(acc), ret, &|fx, lane_ty, a, b| {
-                if lane_ty.is_floating_point() {
+                if *lane_ty.kind() == ty::Float(FloatTy::F128) {
+                    codegen_f16_f128::codegen_f128_binop(fx, BinOp::Mul, a, b)
+                } else if lane_ty.is_floating_point() {
                     codegen_f16_f128::maybe_with_f16_to_f32_pair(fx, a, b, |fx, a, b| {
                         fx.bcx.ins().fmul(a, b)
                     })
@@ -698,7 +798,9 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
             }
 
             simd_reduce(fx, v, None, ret, &|fx, lane_ty, a, b| {
-                if lane_ty.is_floating_point() {
+                if *lane_ty.kind() == ty::Float(FloatTy::F128) {
+                    codegen_f16_f128::codegen_f128_binop(fx, BinOp::Mul, a, b)
+                } else if lane_ty.is_floating_point() {
                     codegen_f16_f128::maybe_with_f16_to_f32_pair(fx, a, b, |fx, a, b| {
                         fx.bcx.ins().fmul(a, b)
                     })
@@ -822,7 +924,7 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                 let a_lane = a.value_lane(fx, lane).load_scalar(fx);
                 let b_lane = b.value_lane(fx, lane).load_scalar(fx);
 
-                let m_lane = fx.bcx.ins().icmp_imm_u(IntCC::Equal, m_lane, 0);
+                let m_lane = crate::common::codegen_icmp_imm(fx, IntCC::Equal, m_lane, 0);
                 let res_lane =
                     CValue::by_val(fx.bcx.ins().select(m_lane, b_lane, a_lane), lane_layout);
 
@@ -844,9 +946,15 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
 
             let expected_int_bits = lane_count.max(8);
             let expected_bytes = expected_int_bits / 8 + ((expected_int_bits % 8 > 0) as u64);
-
-            let m = match m.layout().ty.kind() {
-                ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => m.load_scalar(fx),
+            let is_pow2_int_ok = expected_bytes.is_power_of_two() && expected_bytes <= 16;
+            enum BitmaskSrc {
+                Int(Value),
+                Bytes(Pointer),
+            }
+            let mask_src = match m.layout().ty.kind() {
+                ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => {
+                    BitmaskSrc::Int(m.load_scalar(fx))
+                }
                 ty::Array(elem, len)
                     if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
                         && len
@@ -854,11 +962,18 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                             .expect("expected monomorphic const in codegen")
                             == expected_bytes =>
                 {
-                    m.force_stack(fx).0.load(
-                        fx,
-                        Type::int(expected_int_bits as u16).unwrap(),
-                        MemFlagsData::trusted(),
-                    )
+                    if is_pow2_int_ok {
+                        BitmaskSrc::Int(
+                            m.force_stack(fx).0.load(
+                                fx,
+                                Type::int_with_byte_size(u16::try_from(expected_bytes).unwrap())
+                                    .unwrap(),
+                                MemFlagsData::trusted(),
+                            ),
+                        )
+                    } else {
+                        BitmaskSrc::Bytes(m.force_stack(fx).0)
+                    }
                 }
                 _ => {
                     fx.tcx.dcx().span_fatal(
@@ -881,14 +996,35 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                     Endian::Big => lane_count - 1 - lane,
                     Endian::Little => lane,
                 };
-                let m_lane = fx.bcx.ins().ushr_imm_u(m, mask_lane.cast_signed());
-                let m_lane = fx.bcx.ins().band_imm_u(m_lane, 1);
+                let m_bit = match mask_src {
+                    BitmaskSrc::Int(m_val) => {
+                        let shift = fx.bcx.ins().iconst(types::I32, mask_lane.cast_signed());
+                        let shifted = fx.bcx.ins().ushr(m_val, shift);
+                        let shifted_low = if fx.bcx.func.dfg.value_type(shifted) == types::I128 {
+                            fx.bcx.ins().ireduce(types::I8, shifted)
+                        } else {
+                            shifted
+                        };
+                        fx.bcx.ins().band_imm_u(shifted_low, 1)
+                    }
+                    BitmaskSrc::Bytes(ptr) => {
+                        let byte_idx = i32::try_from(mask_lane / 8).unwrap();
+                        let bit_idx = (mask_lane % 8) as i64;
+                        let byte = ptr.offset(fx, byte_idx.into()).load(
+                            fx,
+                            types::I8,
+                            MemFlagsData::trusted(),
+                        );
+                        let shifted = fx.bcx.ins().ushr_imm_u(byte, bit_idx);
+                        fx.bcx.ins().band_imm_u(shifted, 1)
+                    }
+                };
                 let a_lane = a.value_lane(fx, lane).load_scalar(fx);
                 let b_lane = b.value_lane(fx, lane).load_scalar(fx);
 
-                let m_lane = fx.bcx.ins().icmp_imm_u(IntCC::Equal, m_lane, 0);
+                let m_is_zero = crate::common::codegen_icmp_imm(fx, IntCC::Equal, m_bit, 0);
                 let res_lane =
-                    CValue::by_val(fx.bcx.ins().select(m_lane, b_lane, a_lane), lane_layout);
+                    CValue::by_val(fx.bcx.ins().select(m_is_zero, b_lane, a_lane), lane_layout);
 
                 ret.place_lane(fx, lane).write_cvalue(fx, res_lane);
             }
@@ -928,27 +1064,6 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                 }
             }
 
-            let res_type =
-                Type::int_with_byte_size(u16::try_from(expected_bytes).unwrap()).unwrap();
-            let mut res = type_zero_value(&mut fx.bcx, res_type);
-
-            let lanes = match fx.tcx.sess.target.endian {
-                Endian::Big => Box::new(0..lane_count) as Box<dyn Iterator<Item = u64>>,
-                Endian::Little => Box::new((0..lane_count).rev()) as Box<dyn Iterator<Item = u64>>,
-            };
-            for lane in lanes {
-                let a_lane = a.value_lane(fx, lane).load_scalar(fx);
-
-                // extract sign bit of an int
-                let a_lane_sign =
-                    fx.bcx.ins().ushr_imm_u(a_lane, i64::from(lane_clif_ty.bits() - 1));
-
-                // shift sign bit into result
-                let a_lane_sign = clif_intcast(fx, a_lane_sign, res_type, false);
-                res = fx.bcx.ins().ishl_imm_u(res, 1);
-                res = fx.bcx.ins().bor(res, a_lane_sign);
-            }
-
             match ret.layout().ty.kind() {
                 ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => {}
                 ty::Array(elem, len)
@@ -971,8 +1086,55 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                 }
             }
 
-            let res = CValue::by_val(res, ret.layout());
-            ret.write_cvalue(fx, res);
+            if expected_bytes.is_power_of_two() && expected_bytes <= 16 {
+                let res_type =
+                    Type::int_with_byte_size(u16::try_from(expected_bytes).unwrap()).unwrap();
+                let mut res = type_zero_value(&mut fx.bcx, res_type);
+
+                let lanes = match fx.tcx.sess.target.endian {
+                    Endian::Big => Box::new(0..lane_count) as Box<dyn Iterator<Item = u64>>,
+                    Endian::Little => {
+                        Box::new((0..lane_count).rev()) as Box<dyn Iterator<Item = u64>>
+                    }
+                };
+                let one = fx.bcx.ins().iconst(types::I32, 1);
+                let shift_amt = fx.bcx.ins().iconst(types::I32, i64::from(lane_clif_ty.bits() - 1));
+                for lane in lanes {
+                    let a_lane = a.value_lane(fx, lane).load_scalar(fx);
+                    let a_lane_sign = fx.bcx.ins().ushr(a_lane, shift_amt);
+                    let a_lane_sign = clif_intcast(fx, a_lane_sign, res_type, false);
+                    res = fx.bcx.ins().ishl(res, one);
+                    res = fx.bcx.ins().bor(res, a_lane_sign);
+                }
+                let res = CValue::by_val(res, ret.layout());
+                ret.write_cvalue(fx, res);
+            } else {
+                let ret_ptr = ret.to_ptr();
+                let shift_amt = fx.bcx.ins().iconst(types::I32, i64::from(lane_clif_ty.bits() - 1));
+                for byte_idx in 0..expected_bytes {
+                    let mut byte_val = fx.bcx.ins().iconst(types::I8, 0);
+                    for bit_idx in 0..8u64 {
+                        let lane = byte_idx * 8 + bit_idx;
+                        if lane >= lane_count {
+                            break;
+                        }
+                        let src_lane = match fx.tcx.sess.target.endian {
+                            Endian::Big => lane_count - 1 - lane,
+                            Endian::Little => lane,
+                        };
+                        let a_lane = a.value_lane(fx, src_lane).load_scalar(fx);
+                        let a_lane_sign = fx.bcx.ins().ushr(a_lane, shift_amt);
+                        let sign_i8 = clif_intcast(fx, a_lane_sign, types::I8, false);
+                        let bit_shifted = fx.bcx.ins().ishl_imm_u(sign_i8, bit_idx as i64);
+                        byte_val = fx.bcx.ins().bor(byte_val, bit_shifted);
+                    }
+                    ret_ptr.offset(fx, i32::try_from(byte_idx).unwrap().into()).store(
+                        fx,
+                        byte_val,
+                        MemFlagsData::trusted(),
+                    );
+                }
+            }
         }
 
         sym::simd_saturating_add | sym::simd_saturating_sub => {

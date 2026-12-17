@@ -25,12 +25,14 @@ use crate::pretty_clif::{CommentWriter, format_clif_ir_header};
 use crate::{codegen_f16_f128, enable_verifier};
 
 pub(crate) struct CodegenedFunction {
-    symbol_name: String,
-    func_id: FuncId,
-    func: Function,
-    clif_comments: CommentWriter,
-    func_debug_cx: Option<FunctionDebugContext>,
-    inline_asm: String,
+    pub(crate) symbol_name: String,
+    pub(crate) func_id: FuncId,
+    pub(crate) func: Function,
+    pub(crate) clif_comments: CommentWriter,
+    pub(crate) func_debug_cx: Option<FunctionDebugContext>,
+    pub(crate) inline_asm: String,
+    #[cfg(feature = "jit")]
+    pub(crate) location_sources: crate::driver::jit::constants::LocationSources,
 }
 
 pub(crate) fn codegen_fn<'tcx>(
@@ -112,6 +114,8 @@ pub(crate) fn codegen_fn<'tcx>(
         bcx,
         block_map,
         local_map: IndexVec::with_capacity(mir.local_decls.len()),
+        #[cfg(feature = "jit")]
+        location_sources: Default::default(),
         caller_location: None, // set by `codegen_fn_prelude`
         exception_slot,
 
@@ -129,6 +133,8 @@ pub(crate) fn codegen_fn<'tcx>(
     let clif_comments = fx.clif_comments;
     let func_debug_cx = fx.func_debug_cx;
     let inline_asm = fx.inline_asm;
+    #[cfg(feature = "jit")]
+    let location_sources = fx.location_sources;
 
     fx.constants_cx.finalize(fx.tcx, &mut *fx.module);
 
@@ -146,7 +152,16 @@ pub(crate) fn codegen_fn<'tcx>(
     // Verify function
     verify_func(tcx, &clif_comments, &func);
 
-    CodegenedFunction { symbol_name, func_id, func, clif_comments, func_debug_cx, inline_asm }
+    CodegenedFunction {
+        symbol_name,
+        func_id,
+        func,
+        clif_comments,
+        func_debug_cx,
+        inline_asm,
+        #[cfg(feature = "jit")]
+        location_sources,
+    }
 }
 
 pub(crate) fn compile_fn(

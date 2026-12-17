@@ -327,6 +327,55 @@ pub fn run_compiler(at_args: &[String], callbacks: &mut (dyn Callbacks + Send)) 
 
             let linker = Linker::codegen_and_build_linker(tcx, codegen_backend);
 
+            if std::env::var("CARGO_JIT_RESIDENT").as_deref() == Ok("1")
+                && std::env::var("CARGO_JIT_EMIT_LIB").as_deref() != Ok("1")
+                && sess.dcx().has_errors().is_none()
+                && rustc_jit_hooks::mem_rmeta().last_compile_succeeded()
+            {
+                let session_key = std::env::var("CARGO_JIT_SESSION_KEY").unwrap_or_default();
+                let trace_tyctxt = |msg: &str| {
+                    if let Some(path) = std::env::var_os("CARGO_JIT_TRACE") {
+                        if let Ok(mut f) =
+                            std::fs::OpenOptions::new().create(true).append(true).open(path)
+                        {
+                            use std::io::Write;
+                            let _ = writeln!(f, "{msg}");
+                        }
+                    }
+                };
+                loop {
+                    let exit_code = rustc_jit_hooks::take_resident_exit_code().unwrap_or(0);
+                    let footprint = rustc_jit_hooks::current_process_rss_bytes()
+                        .max(rustc_jit_hooks::mem_rmeta().total_bytes());
+                    rustc_jit_hooks::arena_telemetry().set_current_bytes(footprint);
+                    let need_reset = usize::from(rustc_jit_hooks::arena_telemetry().needs_reset());
+                    trace_tyctxt(&format!("tyctxt_park key={session_key} need_reset={need_reset}"));
+                    if !rustc_jit_hooks::resident_session().wait_for_reuse(
+                        &session_key,
+                        exit_code,
+                        1,
+                        need_reset,
+                    ) {
+                        trace_tyctxt(&format!("tyctxt_drop key={session_key}"));
+                        break;
+                    }
+                    trace_tyctxt(&format!("tyctxt_reuse_hit key={session_key}"));
+                    let _ = rustc_jit_hooks::take_resident_exit_code();
+                    let _ = rustc_jit_hooks::dep_tests().take_dirty_tests();
+                    rustc_jit_hooks::dep_tests().set_counts(0, 0);
+                    rustc_jit_hooks::poly_mir().reset_stats();
+                    rustc_jit_hooks::lazy_debuginfo().clear();
+                    rustc_jit_hooks::mem_rmeta().set_compile_succeeded(false);
+                    rustc_jit_hooks::hot_crates().refresh_from_env();
+                    rustc_jit_hooks::async_borrowck().reset_invalidation();
+                    let _ = codegen_backend.codegen_crate(tcx);
+                    if sess.dcx().has_errors().is_some() {
+                        rustc_jit_hooks::set_resident_exit_code(1);
+                        break;
+                    }
+                }
+            }
+
             if let Some(metrics_dir) = &sess.opts.unstable_opts.metrics_dir {
                 dump_feature_usage_metrics(tcx, metrics_dir);
             }

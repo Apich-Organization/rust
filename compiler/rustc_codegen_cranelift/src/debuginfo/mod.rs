@@ -27,7 +27,12 @@ use rustc_target::callconv::FnAbi;
 
 pub(crate) use self::emit::{DebugReloc, DebugRelocName};
 pub(crate) use self::types::TypeDebugContext;
-pub(crate) use self::unwind::{EXCEPTION_HANDLER_CATCH, EXCEPTION_HANDLER_CLEANUP, UnwindContext};
+#[cfg(feature = "jit")]
+pub(crate) use self::unwind::UnwindRegistration;
+pub(crate) use self::unwind::{
+    EXCEPTION_HANDLER_CATCH, EXCEPTION_HANDLER_CLEANUP, OwnedCallSite, UnwindContext,
+    extract_owned_call_sites,
+};
 use crate::debuginfo::emit::{address_for_data, address_for_func};
 use crate::prelude::*;
 

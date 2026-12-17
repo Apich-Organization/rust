@@ -45,6 +45,29 @@ where
 {
     debug!("save: storing data in {}", path_buf.display());
 
+    if rustc_jit_hooks::mem_incr().is_enabled() {
+        let store_path = path_buf.clone();
+        let mut encoder = FileEncoder::new_memory(
+            &path_buf,
+            Some(Box::new(move |bytes| {
+                rustc_jit_hooks::mem_incr().insert(&store_path, std::sync::Arc::from(bytes));
+            })),
+        );
+        write_file_header(&mut encoder, sess);
+        match encode(encoder) {
+            Ok(position) => {
+                sess.prof.artifact_size(
+                    &name.replace(' ', "_"),
+                    path_buf.file_name().unwrap().to_string_lossy(),
+                    position as u64,
+                );
+                debug!("save: data written to in-memory incremental store successfully");
+            }
+            Err((path, err)) => sess.dcx().emit_fatal(diagnostics::WriteNew { name, path, err }),
+        }
+        return;
+    }
+
     // Delete the old file, if any.
     // Note: It's important that we actually delete the old file and not just
     // truncate and overwrite it, since it might be a shared hard-link, the
@@ -113,21 +136,27 @@ pub(crate) fn open_incremental_file(
     sess: &Session,
     path: &Path,
 ) -> Result<OpenFile, OpenFileError> {
-    let file = fs::File::open(path).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            OpenFileError::NotFoundOrHeaderMismatch
-        } else {
-            OpenFileError::IoError { err }
-        }
-    })?;
+    let mmap = if rustc_jit_hooks::mem_incr().is_enabled()
+        && let Some(arc) = rustc_jit_hooks::mem_incr().get(path)
+    {
+        Mmap::from_arc(arc)
+    } else {
+        let file = fs::File::open(path).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                OpenFileError::NotFoundOrHeaderMismatch
+            } else {
+                OpenFileError::IoError { err }
+            }
+        })?;
 
-    // SAFETY: This process must not modify nor remove the backing file while the memory map lives.
-    // For the dep-graph and the work product index, it is as soon as the decoding is done.
-    // For the query result cache, the memory map is dropped in save_dep_graph before calling
-    // save_in and trying to remove the backing file.
-    //
-    // There is no way to prevent another process from modifying this file.
-    let mmap = unsafe { Mmap::map(file) }?;
+        // SAFETY: This process must not modify nor remove the backing file while the memory map lives.
+        // For the dep-graph and the work product index, it is as soon as the decoding is done.
+        // For the query result cache, the memory map is dropped in save_dep_graph before calling
+        // save_in and trying to remove the backing file.
+        //
+        // There is no way to prevent another process from modifying this file.
+        unsafe { Mmap::map(file) }?
+    };
 
     let mut file = io::Cursor::new(&*mmap);
 

@@ -290,6 +290,8 @@ pub(crate) struct FunctionCx<'m, 'clif, 'tcx: 'm> {
 
     /// When `#[track_caller]` is used, the implicit caller location is stored in this variable.
     pub(crate) caller_location: Option<CValue<'tcx>>,
+    #[cfg(feature = "jit")]
+    pub(crate) location_sources: crate::driver::jit::constants::LocationSources,
 
     /// During cleanup the exception pointer will be stored in this variable.
     pub(crate) exception_slot: Variable,
@@ -422,6 +424,11 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
     pub(crate) fn get_caller_location(&mut self, source_info: mir::SourceInfo) -> CValue<'tcx> {
         self.mir.caller_location_span(source_info, self.caller_location, self.tcx, |span| {
+            // The source map lookup is outside the incremental query graph.
+            #[cfg(feature = "jit")]
+            {
+                self.location_sources.record(self.tcx, span);
+            }
             let const_loc = self.tcx.span_as_caller_location(span);
             crate::constant::codegen_const_value(self, const_loc, self.tcx.caller_location_ty())
         })

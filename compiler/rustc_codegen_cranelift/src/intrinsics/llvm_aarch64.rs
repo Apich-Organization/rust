@@ -258,10 +258,22 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
             ret.write_cvalue(fx, res);
         }
 
-        _ if intrinsic.starts_with("llvm.aarch64.neon.faddv.f32.v") => {
+        _ if intrinsic.starts_with("llvm.aarch64.neon.faddv.f") => {
             intrinsic_args!(fx, args => (v); intrinsic);
 
             simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| fx.bcx.ins().fadd(a, b));
+        }
+
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fmaxv.f") => {
+            intrinsic_args!(fx, args => (v); intrinsic);
+
+            simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| fx.bcx.ins().fmax(a, b));
+        }
+
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fminv.f") => {
+            intrinsic_args!(fx, args => (v); intrinsic);
+
+            simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| fx.bcx.ins().fmin(a, b));
         }
 
         _ if intrinsic.starts_with("llvm.aarch64.neon.smaxv.i") => {

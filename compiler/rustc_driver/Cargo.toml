@@ -9,6 +9,7 @@ crate-type = ["dylib"]
 [dependencies]
 # tidy-alphabetical-start
 rustc_driver_impl = { path = "../rustc_driver_impl" }
+rustc_jit_driver = { path = "../rustc_jit_driver" }
 # tidy-alphabetical-end
 
 [build-dependencies]

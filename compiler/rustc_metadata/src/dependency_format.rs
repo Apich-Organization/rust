@@ -149,7 +149,9 @@ fn calculate_type(tcx: TyCtxt<'_>, ty: CrateType) -> DependencyList {
                         continue;
                     }
                     let src = tcx.used_crate_source(cnum);
-                    if src.rlib.is_some() {
+                    if src.rlib.is_some()
+                        || (sess.opts.unstable_opts.jit_mem_rmeta && src.rmeta.is_some())
+                    {
                         continue;
                     }
                     sess.dcx().emit_err(RlibRequired { crate_name: tcx.crate_name(cnum) });
@@ -271,7 +273,12 @@ fn calculate_type(tcx: TyCtxt<'_>, ty: CrateType) -> DependencyList {
         let src = tcx.used_crate_source(cnum);
         match *kind {
             Linkage::NotLinked | Linkage::IncludedFromDylib => {}
-            Linkage::Static if src.rlib.is_some() => continue,
+            Linkage::Static
+                if src.rlib.is_some()
+                    || (sess.opts.unstable_opts.jit_mem_rmeta && src.rmeta.is_some()) =>
+            {
+                continue;
+            }
             Linkage::Dynamic if src.dylib.is_some() || src.sdylib_interface.is_some() => continue,
             kind => {
                 let kind = match kind {

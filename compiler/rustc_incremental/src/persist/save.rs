@@ -45,6 +45,9 @@ pub(crate) fn save_dep_graph(tcx: TyCtxt<'_>) {
         par_join(
             move || {
                 sess.time("incr_comp_persist_dep_graph", || {
+                    if rustc_jit_hooks::mem_incr().is_enabled() {
+                        return;
+                    }
                     if let Err(err) = fs::rename(&staging_dep_graph_path, &dep_graph_path) {
                         sess.dcx().emit_err(diagnostics::MoveDepGraph {
                             from: &staging_dep_graph_path,

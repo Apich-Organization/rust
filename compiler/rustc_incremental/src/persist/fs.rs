@@ -123,6 +123,8 @@ const DEP_GRAPH_FILENAME: &str = "dep-graph.bin";
 const STAGING_DEP_GRAPH_FILENAME: &str = "dep-graph.part.bin";
 const WORK_PRODUCTS_FILENAME: &str = "work-products.bin";
 const QUERY_CACHE_FILENAME: &str = "query-cache.bin";
+const JIT_SESSION_FILES: [&str; 3] =
+    [QUERY_CACHE_FILENAME, WORK_PRODUCTS_FILENAME, DEP_GRAPH_FILENAME];
 
 // We encode integers using the following base, so they are shorter than decimal
 // or hexadecimal numbers (we want short file and directory names). Since these
@@ -258,7 +260,8 @@ pub(crate) fn prepare_session_directory(
 
     // Find a suitable source directory to copy from. Ignore those that we
     // have already tried before.
-    let old_source_directory = find_source_directory(sess, &crate_dir);
+    let old_source_directory = find_source_directory(sess, &crate_dir)
+        .filter(|dir| rustc_jit_hooks::mem_incr().can_restore(dir, JIT_SESSION_FILES));
 
     let old_session_directory = if let Some(old_source_directory) = old_source_directory {
         debug!("attempting to use: {}", old_source_directory.display());
@@ -314,6 +317,7 @@ pub fn finalize_session_directory(
     let new_path = incr_comp_session_dir.parent().unwrap().join(&*sub_dir_name);
     debug!("finalize_session_directory() - new path: {}", new_path.display());
 
+    rustc_jit_hooks::mem_incr().checkpoint(incr_comp_session_dir, JIT_SESSION_FILES);
     let result = std_fs::rename(incr_comp_session_dir, &new_path).or_else(|e| {
         if !cfg!(windows) || e.kind() != ErrorKind::PermissionDenied {
             return Err(e);
@@ -340,6 +344,12 @@ pub fn finalize_session_directory(
 
     match result {
         Ok(_) => {
+            if rustc_jit_hooks::mem_incr().is_enabled() {
+                for fname in JIT_SESSION_FILES {
+                    rustc_jit_hooks::mem_incr()
+                        .rename(&incr_comp_session_dir.join(fname), &new_path.join(fname));
+                }
+            }
             debug!("finalize_session_directory() - directory renamed successfully");
         }
         Err(e) => {
@@ -358,6 +368,7 @@ pub fn finalize_session_directory(
 
 pub(crate) fn invalidate_old_session_dir(sess: &Session, incr_comp_session: &mut IncrCompSession) {
     if let Some(old_incr_comp_session_dir) = incr_comp_session.old_session_directory.take() {
+        rustc_jit_hooks::mem_incr().remove_prefix(&old_incr_comp_session_dir);
         let res = try {
             let sess_dir_iterator = old_incr_comp_session_dir.read_dir()?;
             for entry in sess_dir_iterator {
@@ -655,6 +666,7 @@ pub(crate) fn garbage_collect_session_directories(
     for directory_name in session_directories {
         if !lock_file_to_session_dir.items().any(|(_, dir)| *dir == directory_name) {
             let path = crate_directory.join(directory_name);
+            rustc_jit_hooks::mem_incr().remove_prefix(&path);
             if let Err(err) = std_fs::remove_dir_all(&path) {
                 sess.dcx().emit_warn(diagnostics::InvalidGcFailed { path: &path, err });
             }
@@ -754,6 +766,7 @@ pub(crate) fn garbage_collect_session_directories(
     // Delete all but the most recent of the candidates
     deletion_candidates.all(|(path, lock)| {
         debug!("garbage_collect_session_directories() - deleting `{}`", path.display());
+        rustc_jit_hooks::mem_incr().remove_prefix(&path);
 
         if let Err(err) = std_fs::remove_dir_all(&path) {
             sess.dcx().emit_warn(diagnostics::FinalizedGcFailed { path: &path, err });
@@ -772,6 +785,7 @@ pub(crate) fn garbage_collect_session_directories(
 
 fn delete_old(sess: &Session, path: &Path) {
     debug!("garbage_collect_session_directories() - deleting `{}`", path.display());
+    rustc_jit_hooks::mem_incr().remove_prefix(path);
 
     if let Err(err) = std_fs::remove_dir_all(path) {
         sess.dcx().emit_warn(diagnostics::SessionGcFailed { path, err });

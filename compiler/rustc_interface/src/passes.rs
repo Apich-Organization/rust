@@ -1151,7 +1151,24 @@ fn run_required_analyses(tcx: TyCtxt<'_>) {
     // This improves performance by allowing lock-free access to them.
     tcx.untracked().definitions.freeze();
 
-    sess.time("MIR_borrow_checking", || {
+    // Keep the full set of body checks, including items absent from the JIT mono graph.
+    // Visibility is independent after definitions freeze. The normal privacy pass below
+    // reuses the query result. Join before checking errors or publishing any JIT code.
+    if sess.opts.unstable_opts.jit_async_borrowck {
+        rustc_data_structures::sync::par_join(
+            || check_mir_bodies(tcx),
+            || tcx.ensure_ok().effective_visibilities(()),
+        );
+    } else {
+        check_mir_bodies(tcx);
+    }
+
+    sess.time("layout_testing", || layout_test::test_layout(tcx));
+    sess.time("abi_testing", || abi_test::test_abi(tcx));
+}
+
+fn check_mir_bodies(tcx: TyCtxt<'_>) {
+    tcx.sess.time("MIR_borrow_checking", || {
         tcx.par_hir_body_owners(|def_id| {
             let not_typeck_child = !tcx.is_typeck_child(def_id.to_def_id());
             if not_typeck_child {
@@ -1190,9 +1207,6 @@ fn run_required_analyses(tcx: TyCtxt<'_>) {
             }
         });
     });
-
-    sess.time("layout_testing", || layout_test::test_layout(tcx));
-    sess.time("abi_testing", || abi_test::test_abi(tcx));
 }
 
 /// Runs the type-checking, region checking and other miscellaneous analysis

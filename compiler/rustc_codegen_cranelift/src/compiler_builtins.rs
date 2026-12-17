@@ -54,6 +54,11 @@ macro_rules! builtin_functions {
                 builder.symbol(name, val);
             }
         }
+
+        #[cfg(feature = "jit")]
+        pub(crate) fn is_registered_for_jit(sym: &str) -> bool {
+            [$($(#[$attr])? stringify!($name)),*].contains(&sym)
+        }
     };
 }
 

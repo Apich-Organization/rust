@@ -902,7 +902,7 @@ fn has_allow_dead_code_or_lang_attr(
     if has_allow_expect_dead_code(tcx, def_id) {
         Some(ComesFromAllowExpect::Yes)
     } else if has_used_like_attr(tcx, def_id)
-        || find_attr!(tcx, def_id, Lang(..) | RustcCanonicalSymbol)
+        || find_attr!(tcx, def_id, Lang(..) | RustcCanonicalSymbol | RustcTestMarker(..))
     {
         Some(ComesFromAllowExpect::No)
     } else {
@@ -1026,7 +1026,9 @@ fn create_and_seed_worklist(tcx: TyCtxt<'_>) -> SeedWorklists {
 
     // Under `--test`, what `main` resolves to is the would-be entry point of a normal build,
     // so keep it live, unless a stripped user `#[rustc_main]` would have been the entry instead.
-    if tcx.sess.is_test_crate()
+    if (tcx.sess.is_test_crate()
+        || (std::env::var("CARGO_JIT_TEST_MODE").as_deref() == Ok("1")
+            && std::env::var("CARGO_JIT_EMIT_LIB").as_deref() != Ok("1")))
         && !tcx.sess.removed_rustc_main_attr.load(Ordering::Relaxed)
         && let Some(main_def) = tcx.resolutions(()).main_def
         && let Some(def_id) = main_def.opt_fn_def_id()

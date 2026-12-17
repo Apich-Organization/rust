@@ -9,6 +9,8 @@ use cranelift_module::{
 use cranelift_object::{ObjectModule, ObjectProduct};
 
 use crate::UnwindContext;
+#[cfg(feature = "jit")]
+use crate::debuginfo::UnwindRegistration;
 
 /// A wrapper around a [Module] which adds any defined function to the [UnwindContext].
 pub(crate) struct UnwindModule<T> {
@@ -33,10 +35,31 @@ impl UnwindModule<ObjectModule> {
 
 #[cfg(feature = "jit")]
 impl UnwindModule<cranelift_jit::JITModule> {
-    pub(crate) fn finalize_definitions(mut self) -> cranelift_jit::JITModule {
+    pub(crate) fn add_unwind_info(
+        &mut self,
+        func_id: FuncId,
+        code_len: u32,
+        unwind_info: cranelift_codegen::isa::unwind::UnwindInfo,
+        call_sites: &[crate::debuginfo::OwnedCallSite],
+    ) {
+        self.unwind_context.add_unwind_info(
+            &mut self.module,
+            func_id,
+            code_len,
+            unwind_info,
+            call_sites,
+        );
+    }
+
+    pub(crate) fn finalize_definitions(
+        mut self,
+        arena_state: Option<
+            &std::sync::Arc<std::sync::Mutex<crate::driver::cargo_jit::ArenaSlabState>>,
+        >,
+    ) -> (cranelift_jit::JITModule, UnwindRegistration) {
         self.module.finalize_definitions().unwrap();
-        unsafe { self.unwind_context.register_jit(&self.module) };
-        self.module
+        let reg = unsafe { self.unwind_context.register_jit(&self.module, arena_state) };
+        (self.module, reg)
     }
 }
 
@@ -97,12 +120,12 @@ impl<T: Module> Module for UnwindModule<T> {
 
     fn define_function_bytes(
         &mut self,
-        _func_id: FuncId,
-        _alignment: u64,
-        _bytes: &[u8],
-        _relocs: &[ModuleReloc],
+        func_id: FuncId,
+        alignment: u64,
+        bytes: &[u8],
+        relocs: &[ModuleReloc],
     ) -> ModuleResult<()> {
-        unimplemented!()
+        self.module.define_function_bytes(func_id, alignment, bytes, relocs)
     }
 
     fn define_data(&mut self, data_id: DataId, data: &DataDescription) -> ModuleResult<()> {

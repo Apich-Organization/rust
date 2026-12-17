@@ -12,14 +12,17 @@
 
 extern crate rustc_abi;
 extern crate rustc_ast;
+extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_index;
+extern crate rustc_jit_hooks;
 extern crate rustc_log;
 extern crate rustc_middle;
+extern crate rustc_monomorphize;
 extern crate rustc_session;
 extern crate rustc_span;
 #[cfg(feature = "jit")]
@@ -120,6 +123,9 @@ impl<F: Fn() -> String> Drop for PrintOnPanic<F> {
 pub struct CraneliftCodegenBackend {
     // Set by `init` if not already set. (E.g. by cg_clif.)
     pub config: Option<BackendConfig>,
+    // Codegen can be re-entered on a parked TyCtxt. Dep nodes are single-assignment.
+    #[cfg(feature = "jit")]
+    jit_started: std::sync::atomic::AtomicBool,
 }
 
 impl CodegenBackend for CraneliftCodegenBackend {
@@ -225,7 +231,20 @@ impl CodegenBackend for CraneliftCodegenBackend {
         let config = self.config.as_ref().unwrap();
         if config.jit_mode {
             #[cfg(feature = "jit")]
-            driver::jit::run_jit(tcx, self.target_cpu(tcx.sess), config.jit_args.clone());
+            {
+                if let Some(code) = driver::jit::run_jit(
+                    tcx,
+                    self.target_cpu(tcx.sess),
+                    config.jit_args.clone(),
+                    !self.jit_started.swap(true, std::sync::atomic::Ordering::Relaxed),
+                ) {
+                    rustc_jit_hooks::set_resident_exit_code(code);
+                }
+                Box::new(rustc_codegen_ssa::CompiledModules {
+                    modules: vec![],
+                    allocator_module: None,
+                })
+            }
 
             #[cfg(not(feature = "jit"))]
             tcx.dcx().fatal("jit support was disabled when compiling rustc_codegen_cranelift");
@@ -303,18 +322,18 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     }
 
     use rustc_session::config::OptLevel;
-    match sess.opts.optimize {
-        OptLevel::No => {
-            flags_builder.set("opt_level", "none").unwrap();
-        }
-        OptLevel::Less
-        | OptLevel::More
-        | OptLevel::Size
-        | OptLevel::SizeMin
-        | OptLevel::Aggressive => {
-            flags_builder.set("opt_level", "speed_and_size").unwrap();
-        }
-    }
+    let jit_opt_override = if jit { env::var("CARGO_JIT_OPT_LEVEL").ok() } else { None };
+    let opt_level_str = match jit_opt_override.as_deref() {
+        Some("0" | "none") => "none",
+        Some("1" | "2" | "3" | "speed") => "speed",
+        Some("s" | "z" | "speed_and_size") => "speed_and_size",
+        _ => match sess.opts.optimize {
+            OptLevel::No => "none",
+            OptLevel::Less | OptLevel::More | OptLevel::Aggressive => "speed",
+            OptLevel::Size | OptLevel::SizeMin => "speed_and_size",
+        },
+    };
+    flags_builder.set("opt_level", opt_level_str).unwrap();
 
     if let target_lexicon::OperatingSystem::Windows = target_tuple.operating_system {
         // FIXME remove dependency on this from the Rust ABI. cc bytecodealliance/wasmtime#9510
@@ -378,5 +397,9 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
 /// This is the entrypoint for a hot plugged rustc_codegen_cranelift
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    Box::new(CraneliftCodegenBackend { config: None })
+    Box::new(CraneliftCodegenBackend {
+        config: None,
+        #[cfg(feature = "jit")]
+        jit_started: Default::default(),
+    })
 }

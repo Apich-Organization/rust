@@ -13,6 +13,13 @@ pub(super) fn codegen_return_param<'tcx>(
     block_params_iter: &mut impl Iterator<Item = Value>,
 ) -> CPlace<'tcx> {
     let (ret_place, ret_param): (_, SmallVec<[_; 2]>) = match fx.fn_abi.ret.mode {
+        PassMode::Direct(_)
+            if !crate::intrinsics::is_supported_direct_simd(fx.fn_abi.ret.layout) =>
+        {
+            let ret_param = block_params_iter.next().unwrap();
+            assert_eq!(fx.bcx.func.dfg.value_type(ret_param), fx.pointer_type);
+            (CPlace::for_ptr(Pointer::new(ret_param), fx.fn_abi.ret.layout), smallvec![ret_param])
+        }
         PassMode::Ignore | PassMode::Direct(_) | PassMode::Pair(_, _) | PassMode::Cast { .. } => {
             let is_ssa = ssa_analyzed[RETURN_PLACE].is_ssa(fx, fx.fn_abi.ret.layout.ty);
             (super::make_local_place(fx, RETURN_PLACE, fx.fn_abi.ret.layout, is_ssa), smallvec![])
@@ -52,9 +59,14 @@ pub(super) fn codegen_with_call_return_arg<'tcx>(
         PassMode::Ignore => (None, None),
         PassMode::Indirect { attrs: _, meta_attrs: None, address_space: _, mode: _ } => {
             if let Some(ret_ptr) = ret_place.try_to_ptr() {
-                // This is an optimization to prevent unnecessary copies of the return value when
-                // the return place is already a memory place as opposed to a register.
-                // This match arm can be safely removed.
+                (None, Some(ret_ptr.get_addr(fx)))
+            } else {
+                let place = CPlace::new_stack_slot(fx, ret_arg_abi.layout);
+                (Some(place), Some(place.to_ptr().get_addr(fx)))
+            }
+        }
+        PassMode::Direct(_) if !crate::intrinsics::is_supported_direct_simd(ret_arg_abi.layout) => {
+            if let Some(ret_ptr) = ret_place.try_to_ptr() {
                 (None, Some(ret_ptr.get_addr(fx)))
             } else {
                 let place = CPlace::new_stack_slot(fx, ret_arg_abi.layout);
@@ -71,6 +83,12 @@ pub(super) fn codegen_with_call_return_arg<'tcx>(
 
     match ret_arg_abi.mode {
         PassMode::Ignore => {}
+        PassMode::Direct(_) if !crate::intrinsics::is_supported_direct_simd(ret_arg_abi.layout) => {
+            if let Some(ret_temp_place) = ret_temp_place {
+                let ret_temp_value = ret_temp_place.to_cvalue(fx);
+                ret_place.write_cvalue(fx, ret_temp_value);
+            }
+        }
         PassMode::Direct(_) => {
             let ret_val = results[0];
             ret_place.write_cvalue(fx, CValue::by_val(ret_val, ret_arg_abi.layout));
@@ -108,6 +126,11 @@ pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
         }
         PassMode::Indirect { attrs: _, meta_attrs: Some(_), address_space: _, mode: _ } => {
             unreachable!("unsized return value")
+        }
+        PassMode::Direct(_)
+            if !crate::intrinsics::is_supported_direct_simd(fx.fn_abi.ret.layout) =>
+        {
+            fx.bcx.ins().return_(&[]);
         }
         PassMode::Direct(_) => {
             let place = fx.get_local_place(RETURN_PLACE);

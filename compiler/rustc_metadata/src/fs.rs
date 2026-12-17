@@ -36,6 +36,16 @@ pub fn emit_wrapper_file(sess: &Session, data: &[u8], tmpdir: &Path, name: &str)
 }
 
 pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> Result<EncodedMetadata, ErrorGuaranteed> {
+    if tcx.sess.opts.unstable_opts.jit_mem_rmeta
+        && !tcx.sess.opts.output_types.contains_key(&OutputType::Metadata)
+        && !tcx.crate_types().contains(&CrateType::ProcMacro)
+        && (!tcx.needs_metadata()
+            || (std::env::var("CARGO_JIT_TEST_MODE").as_deref() == Ok("1")
+                && std::env::var("CARGO_JIT_EMIT_LIB").as_deref() != Ok("1")))
+    {
+        return Ok(EncodedMetadata::empty());
+    }
+
     let out_filename = filename_for_metadata(tcx.sess, tcx.output_filenames(()));
     // To avoid races with another rustc process scanning the output directory,
     // we need to write the file somewhere else and atomically move it to its
@@ -108,11 +118,26 @@ pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> Result<EncodedMetadata, Err
     };
 
     // Load metadata back to memory: codegen may need to include it in object files.
-    let metadata =
-        EncodedMetadata::from_path(metadata_filename, metadata_stub_filename, metadata_tmpdir)
-            .unwrap_or_else(|err| {
-                tcx.dcx().emit_fatal(FailedCreateEncodedMetadata { err });
-            });
+    let metadata = EncodedMetadata::from_path(
+        metadata_filename.clone(),
+        metadata_stub_filename,
+        metadata_tmpdir,
+    )
+    .unwrap_or_else(|err| {
+        tcx.dcx().emit_fatal(FailedCreateEncodedMetadata { err });
+    });
+
+    if tcx.sess.opts.unstable_opts.jit_mem_rmeta {
+        rustc_jit_hooks::mem_rmeta().set_enabled(true);
+        let arc_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(metadata.full());
+        let changed = if let OutFileName::Real(ref path) = out_filename {
+            rustc_jit_hooks::mem_rmeta().store_and_check_changed(&path.to_string_lossy(), arc_bytes)
+        } else {
+            rustc_jit_hooks::mem_rmeta()
+                .store_and_check_changed(&metadata_filename.to_string_lossy(), arc_bytes)
+        };
+        rustc_jit_hooks::mem_rmeta().set_last_rmeta_changed(changed);
+    }
 
     Ok(metadata)
 }

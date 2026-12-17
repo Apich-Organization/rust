@@ -133,13 +133,16 @@ pub fn load_query_result_cache(
         return Some(OnDiskCache::new_empty());
     };
     match file_format::open_incremental_file(sess, &path) {
-        Ok(OpenFile { mmap, start_pos }) => {
-            let cache = OnDiskCache::new(sess, mmap, start_pos).unwrap_or_else(|()| {
+        Ok(OpenFile { mmap, start_pos }) => match OnDiskCache::new(sess, mmap, start_pos) {
+            Ok(cache) => {
+                rustc_jit_hooks::mem_incr().trace_query_cache(&path);
+                Some(cache)
+            }
+            Err(()) => {
                 sess.dcx().emit_warn(diagnostics::CorruptFile { path: &path });
-                OnDiskCache::new_empty()
-            });
-            Some(cache)
-        }
+                Some(OnDiskCache::new_empty())
+            }
+        },
         Err(OpenFileError::NotFoundOrHeaderMismatch | OpenFileError::IoError { .. }) => {
             Some(OnDiskCache::new_empty())
         }
@@ -219,11 +222,21 @@ pub fn setup_dep_graph(
     // Stream the dep-graph to an alternate file, to avoid overwriting anything in case of errors.
     let path_buf = staging_dep_graph_path(&incr_comp_session);
 
-    let mut encoder = FileEncoder::new(&path_buf).unwrap_or_else(|err| {
-        // We're in incremental mode but couldn't set up streaming output of the dep graph.
-        // Exit immediately instead of continuing in an inconsistent and untested state.
-        sess.dcx().emit_fatal(diagnostics::CreateDepGraph { path: &path_buf, err })
-    });
+    let mut encoder = if rustc_jit_hooks::mem_incr().is_enabled() {
+        let final_path = dep_graph_path(&incr_comp_session);
+        FileEncoder::new_memory(
+            &path_buf,
+            Some(Box::new(move |bytes| {
+                rustc_jit_hooks::mem_incr().insert(&final_path, std::sync::Arc::from(bytes));
+            })),
+        )
+    } else {
+        FileEncoder::new(&path_buf).unwrap_or_else(|err| {
+            // We're in incremental mode but couldn't set up streaming output of the dep graph.
+            // Exit immediately instead of continuing in an inconsistent and untested state.
+            sess.dcx().emit_fatal(diagnostics::CreateDepGraph { path: &path_buf, err })
+        })
+    };
 
     file_format::write_file_header(&mut encoder, sess);
 

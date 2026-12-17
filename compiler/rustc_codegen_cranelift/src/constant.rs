@@ -46,6 +46,66 @@ pub(crate) fn codegen_static(tcx: TyCtxt<'_>, module: &mut dyn Module, def_id: D
     )
 }
 
+fn is_jit_tls_emulated(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    let jit_mode =
+        tcx.sess.opts.cg.llvm_args.iter().any(|a| a == "jit-mode" || a == "jit-lazy-mode");
+    jit_mode
+        && (def_id.is_local()
+            || rustc_jit_hooks::hot_crates().is_hot_crate(tcx.crate_name(def_id.krate).as_str()))
+}
+
+fn emit_jit_tls_lookup<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    def_id: DefId,
+    local_data_id: cranelift_codegen::ir::GlobalValue,
+) -> Value {
+    let ty = fx.tcx.normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        fx.tcx.type_of(def_id).instantiate_identity(),
+    );
+    let static_layout = fx.layout_of(ty);
+    let size = static_layout.size.bytes();
+    let align = static_layout.align.bytes().max(1);
+    let init_ptr = fx.bcx.ins().symbol_value(fx.pointer_type, local_data_id);
+    let size_val = fx.bcx.ins().iconst(fx.pointer_type, size as i64);
+    let align_val = fx.bcx.ins().iconst(fx.pointer_type, align as i64);
+    fx.lib_call(
+        "__cargo_jit_tls_get",
+        vec![
+            AbiParam::new(fx.pointer_type),
+            AbiParam::new(fx.pointer_type),
+            AbiParam::new(fx.pointer_type),
+        ],
+        vec![AbiParam::new(fx.pointer_type)],
+        &[init_ptr, size_val, align_val],
+    )[0]
+}
+
+fn native_jit_tls(fx: &mut FunctionCx<'_, '_, '_>, def_id: DefId) -> Option<Value> {
+    #[cfg(all(feature = "jit", unix))]
+    if !def_id.is_local()
+        && fx.tcx.is_thread_local_static(def_id)
+        && fx.tcx.sess.opts.cg.llvm_args.iter().any(|a| a == "jit-mode" || a == "jit-lazy-mode")
+        && !is_jit_tls_emulated(fx.tcx, def_id)
+    {
+        let name = fx.tcx.symbol_name(Instance::mono(fx.tcx, def_id)).name;
+        let key = crate::driver::cargo_jit::native_tls_key(name).unwrap_or_else(|| {
+            fx.tcx.dcx().fatal(format!("cannot resolve native TLS symbol {name}"))
+        });
+        let value = fx.bcx.ins().iconst(fx.pointer_type, key as i64);
+        return Some(
+            fx.lib_call(
+                "__cargo_jit_native_tls",
+                vec![AbiParam::new(fx.pointer_type)],
+                vec![AbiParam::new(fx.pointer_type)],
+                &[value],
+            )[0],
+        );
+    }
+    let _ = (fx, def_id);
+    None
+}
+
 pub(crate) fn codegen_tls_ref<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     def_id: DefId,
@@ -59,6 +119,8 @@ pub(crate) fn codegen_tls_ref<'tcx>(
         let func_ref = fx.get_function_ref(instance);
         let call = fx.bcx.ins().call(func_ref, &[]);
         fx.bcx.func.dfg.first_result(call)
+    } else if let Some(ptr) = native_jit_tls(fx, def_id) {
+        ptr
     } else {
         let data_id = data_id_for_static(
             fx.tcx, fx.module, def_id, false,
@@ -69,7 +131,11 @@ pub(crate) fn codegen_tls_ref<'tcx>(
         if fx.clif_comments.enabled() {
             fx.add_comment(local_data_id, format!("tls {:?}", def_id));
         }
-        fx.bcx.ins().tls_value(fx.pointer_type, local_data_id)
+        if is_jit_tls_emulated(fx.tcx, def_id) {
+            emit_jit_tls_lookup(fx, def_id, local_data_id)
+        } else {
+            fx.bcx.ins().tls_value(fx.pointer_type, local_data_id)
+        }
     };
     CValue::by_val(tls_ptr, layout)
 }
@@ -184,24 +250,33 @@ pub(crate) fn codegen_const_value<'tcx>(
                     }
                     GlobalAlloc::Static(def_id) => {
                         assert!(fx.tcx.is_static(def_id));
-                        let data_id = data_id_for_static(
-                            fx.tcx, fx.module, def_id, false,
-                            // For a declaration the stated mutability doesn't matter.
-                            false,
-                        );
-                        let local_data_id = fx.module.declare_data_in_func(data_id, fx.bcx.func);
-                        if fx.clif_comments.enabled() {
-                            fx.add_comment(local_data_id, format!("{:?}", def_id));
-                        }
-                        if fx
-                            .tcx
-                            .codegen_fn_attrs(def_id)
-                            .flags
-                            .contains(CodegenFnAttrFlags::THREAD_LOCAL)
-                        {
-                            fx.bcx.ins().tls_value(fx.pointer_type, local_data_id)
+                        if let Some(ptr) = native_jit_tls(fx, def_id) {
+                            ptr
                         } else {
-                            fx.bcx.ins().symbol_value(fx.pointer_type, local_data_id)
+                            let data_id = data_id_for_static(
+                                fx.tcx, fx.module, def_id, false,
+                                // For a declaration the stated mutability doesn't matter.
+                                false,
+                            );
+                            let local_data_id =
+                                fx.module.declare_data_in_func(data_id, fx.bcx.func);
+                            if fx.clif_comments.enabled() {
+                                fx.add_comment(local_data_id, format!("{:?}", def_id));
+                            }
+                            if fx
+                                .tcx
+                                .codegen_fn_attrs(def_id)
+                                .flags
+                                .contains(CodegenFnAttrFlags::THREAD_LOCAL)
+                            {
+                                if is_jit_tls_emulated(fx.tcx, def_id) {
+                                    emit_jit_tls_lookup(fx, def_id, local_data_id)
+                                } else {
+                                    fx.bcx.ins().tls_value(fx.pointer_type, local_data_id)
+                                }
+                            } else {
+                                fx.bcx.ins().symbol_value(fx.pointer_type, local_data_id)
+                            }
                         }
                     }
                 };
@@ -305,7 +380,8 @@ fn data_id_for_static(
             symbol_name,
             linkage,
             false,
-            attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL),
+            attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
+                && !is_jit_tls_emulated(tcx, def_id),
         ) {
             Ok(data_id) => data_id,
             Err(ModuleError::IncompatibleDeclaration(_)) => tcx.dcx().fatal(format!(
@@ -356,7 +432,7 @@ fn data_id_for_static(
         symbol_name,
         linkage,
         definition_writable,
-        attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL),
+        attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) && !is_jit_tls_emulated(tcx, def_id),
     ) {
         Ok(data_id) => data_id,
         Err(ModuleError::IncompatibleDeclaration(_)) => tcx.dcx().fatal(format!(

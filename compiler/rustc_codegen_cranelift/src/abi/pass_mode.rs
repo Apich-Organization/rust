@@ -43,16 +43,47 @@ fn apply_attrs_to_abi_param(param: AbiParam, arg_attrs: ArgAttributes) -> AbiPar
     }
 }
 
+fn push_reg_abi_params(
+    reg: Reg,
+    mut offset: Size,
+    res: &mut SmallVec<[(Size, AbiParam); 2]>,
+) -> Size {
+    if let RegKind::Vector { .. } = reg.kind {
+        let mut rem = reg.size.bytes();
+        while rem > 0 {
+            let (chunk, ty) = if rem >= 16 {
+                (16, types::I8X16)
+            } else if rem >= 8 {
+                (8, types::I64)
+            } else if rem >= 4 {
+                (4, types::I32)
+            } else if rem >= 2 {
+                (2, types::I16)
+            } else {
+                (1, types::I8)
+            };
+            res.push((offset, AbiParam::new(ty)));
+            offset += Size::from_bytes(chunk);
+            rem -= chunk;
+        }
+    } else {
+        let arg = reg_to_abi_param(reg);
+        res.push((offset, arg));
+        offset += Size::from_bytes(arg.value_type.bytes());
+    }
+    offset
+}
+
 fn cast_target_to_abi_params(cast: &CastTarget) -> SmallVec<[(Size, AbiParam); 2]> {
     if let Some(offset_from_start) = cast.rest_offset {
         assert_eq!(cast.prefix.len(), 1);
         assert_eq!(cast.rest.unit.size, cast.rest.total);
         let first = cast.prefix[0];
         let second = cast.rest.unit;
-        return smallvec![
-            (Size::ZERO, reg_to_abi_param(first)),
-            (offset_from_start, reg_to_abi_param(second))
-        ];
+        let mut res = SmallVec::new();
+        push_reg_abi_params(first, Size::ZERO, &mut res);
+        push_reg_abi_params(second, offset_from_start, &mut res);
+        return res;
     }
 
     let (rest_count, rem_bytes) = if cast.rest.unit.size.bytes() == 0 {
@@ -69,18 +100,13 @@ fn cast_target_to_abi_params(cast: &CastTarget) -> SmallVec<[(Size, AbiParam); 2
     // different types in Cranelift IR. Instead a single array of primitive types is used.
 
     // Create list of fields in the main structure
-    let args = cast
-        .prefix
-        .iter()
-        .map(|&reg| reg_to_abi_param(reg))
-        .chain((0..rest_count).map(|_| reg_to_abi_param(cast.rest.unit)));
+    let args_regs = cast.prefix.iter().copied().chain((0..rest_count).map(|_| cast.rest.unit));
 
     let mut res = SmallVec::new();
     let mut offset = Size::ZERO;
 
-    for arg in args {
-        res.push((offset, arg));
-        offset += Size::from_bytes(arg.value_type.bytes());
+    for reg in args_regs {
+        offset = push_reg_abi_params(reg, offset, &mut res);
     }
 
     // Append final integer
@@ -106,8 +132,12 @@ impl<'tcx> ArgAbiExt<'tcx> for ArgAbi<'tcx, Ty<'tcx>> {
                     attrs
                 )],
                 BackendRepr::SimdVector { .. } => {
-                    let vector_ty = crate::intrinsics::clif_vector_type(tcx, self.layout);
-                    smallvec![AbiParam::new(vector_ty)]
+                    if crate::intrinsics::is_supported_direct_simd(self.layout) {
+                        let vector_ty = crate::intrinsics::clif_vector_type(tcx, self.layout);
+                        smallvec![AbiParam::new(vector_ty)]
+                    } else {
+                        smallvec![AbiParam::new(pointer_ty(tcx))]
+                    }
                 }
                 _ => unreachable!("{:?}", self.layout.backend_repr),
             },
@@ -165,8 +195,15 @@ impl<'tcx> ArgAbiExt<'tcx> for ArgAbi<'tcx, Ty<'tcx>> {
                     )],
                 ),
                 BackendRepr::SimdVector { .. } => {
-                    let vector_ty = crate::intrinsics::clif_vector_type(tcx, self.layout);
-                    (None, vec![apply_attrs_to_abi_param(AbiParam::new(vector_ty), attrs)])
+                    if crate::intrinsics::is_supported_direct_simd(self.layout) {
+                        let vector_ty = crate::intrinsics::clif_vector_type(tcx, self.layout);
+                        (None, vec![apply_attrs_to_abi_param(AbiParam::new(vector_ty), attrs)])
+                    } else {
+                        (
+                            Some(AbiParam::special(pointer_ty(tcx), ArgumentPurpose::StructReturn)),
+                            vec![],
+                        )
+                    }
                 }
                 _ => unreachable!("{:?}", self.layout.backend_repr),
             },
@@ -262,7 +299,20 @@ pub(super) fn adjust_arg_for_abi<'tcx>(
     assert_assignable(fx, arg.layout().ty, arg_abi.layout.ty, 16);
     match arg_abi.mode {
         PassMode::Ignore => smallvec![],
-        PassMode::Direct(_) => smallvec![arg.load_scalar(fx)],
+        PassMode::Direct(_) => {
+            if crate::intrinsics::is_supported_direct_simd(arg_abi.layout) {
+                smallvec![arg.load_scalar(fx)]
+            } else if is_owned {
+                match arg.force_stack(fx) {
+                    (ptr, None) => smallvec![ptr.get_addr(fx)],
+                    (ptr, Some(meta)) => smallvec![ptr.get_addr(fx), meta],
+                }
+            } else {
+                let place = CPlace::new_stack_slot(fx, arg.layout());
+                place.write_cvalue(fx, arg);
+                smallvec![place.to_ptr().get_addr(fx)]
+            }
+        }
         PassMode::Pair(_, _) => {
             let (a, b) = arg.load_scalar_pair(fx);
             smallvec![a, b]
@@ -319,7 +369,11 @@ pub(super) fn cvalue_for_param<'tcx>(
         PassMode::Ignore => return None,
         PassMode::Direct(_) => {
             assert_eq!(block_params.len(), 1, "{:?}", block_params);
-            CValue::by_val(block_params[0], arg_abi.layout)
+            if crate::intrinsics::is_supported_direct_simd(arg_abi.layout) {
+                CValue::by_val(block_params[0], arg_abi.layout)
+            } else {
+                CValue::by_ref(Pointer::new(block_params[0]), arg_abi.layout)
+            }
         }
         PassMode::Pair(_, _) => {
             assert_eq!(block_params.len(), 2, "{:?}", block_params);

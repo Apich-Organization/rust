@@ -52,6 +52,7 @@ members = [
 
 exclude = [
   "build",
+  "cargo-jit",
   "compiler/rustc_codegen_cranelift",
   "compiler/rustc_codegen_gcc",
   "src/bootstrap",

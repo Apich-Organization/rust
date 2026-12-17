@@ -127,6 +127,103 @@ pub(crate) fn expand_test_or_bench(
 
     // If we're not in test configuration, remove the annotated item
     if !cx.ecfg.should_test {
+        if !is_bench
+            && std::env::var("CARGO_JIT_RESIDENT").as_deref() == Ok("1")
+            && std::env::var("CARGO_JIT_TEST_MODE").as_deref() == Ok("1")
+            && std::env::var("CARGO_JIT_EMIT_LIB").as_deref() != Ok("1")
+        {
+            // The resident runner calls a zero-argument thunk. Enforce the
+            // same signature constraints as the standard harness first.
+            if check_test_signature(cx, &item, fn_).is_err() {
+                return Vec::new();
+            }
+            let fn_ident = fn_.ident;
+            let test_path_symbol =
+                Symbol::intern(&item_path(&cx.current_expansion.module.mod_path[1..], &fn_ident));
+            let sp = cx.with_def_site_ctxt(attr_sp);
+            let returns_unit = match &fn_.sig.decl.output {
+                ast::FnRetTy::Default(_) => true,
+                ast::FnRetTy::Ty(ty) => {
+                    matches!(&ty.kind, ast::TyKind::Tup(elems) if elems.is_empty())
+                }
+            };
+            let mut item = item;
+            if returns_unit {
+                item.attrs.push(cx.attr_name_value_str(
+                    sym::rustc_test_marker,
+                    test_path_symbol,
+                    sp,
+                ));
+                return if is_stmt {
+                    vec![Annotatable::Stmt(Box::new(cx.stmt_item(item.span, item)))]
+                } else {
+                    vec![Annotatable::Item(item)]
+                };
+            }
+
+            // Non-unit return (e.g. `-> Result<(), E>` or `-> ExitCode`):
+            // emit the original fn plus a `() -> ()` wrapper marked with `rustc_test_marker`.
+            let mut forwarded_attrs = ThinVec::new();
+            item.attrs.retain(|attr| {
+                if attr.has_name(sym::ignore) || attr.has_name(sym::should_panic) {
+                    forwarded_attrs.push(attr.clone());
+                    false
+                } else if attr.has_name(sym::cfg) {
+                    forwarded_attrs.push(attr.clone());
+                    true
+                } else {
+                    true
+                }
+            });
+            let fn_name_str = fn_ident.name.as_str();
+            let raw_call = format!("r#{fn_name_str}");
+            let wrapper_src = format!(
+                "#[doc(hidden)] fn __cargo_jit_test_thunk_{name}() {{ \
+                    let __res = ::std::process::Termination::report({raw_call}()); \
+                    if ::std::format!(\"{{:?}}\", __res) != ::std::format!(\"{{:?}}\", ::std::process::ExitCode::SUCCESS) {{ \
+                        ::std::panic!(\"test returned non-success termination: {{:?}}\", __res); \
+                    }} \
+                }}",
+                name = fn_name_str,
+            );
+            let filename = rustc_span::FileName::macro_expansion_source_code(&wrapper_src);
+            if let Ok(ts) = rustc_parse::source_str_to_stream(
+                &cx.sess.psess,
+                filename,
+                wrapper_src,
+                Some(fn_ident.span),
+            ) {
+                let mut parser = rustc_parse::parser::Parser::new(&cx.sess.psess, ts, None);
+                if let Ok(Some(mut wrapper_item)) = parser.parse_item(
+                    rustc_parse::parser::ForceCollect::No,
+                    rustc_parse::parser::AllowConstBlockItems::Yes,
+                ) {
+                    wrapper_item.attrs.extend(forwarded_attrs);
+                    wrapper_item.attrs.push(cx.attr_name_value_str(
+                        sym::rustc_test_marker,
+                        test_path_symbol,
+                        sp,
+                    ));
+                    return if is_stmt {
+                        vec![
+                            Annotatable::Stmt(Box::new(cx.stmt_item(item.span, item))),
+                            Annotatable::Stmt(Box::new(
+                                cx.stmt_item(wrapper_item.span, wrapper_item),
+                            )),
+                        ]
+                    } else {
+                        vec![Annotatable::Item(item), Annotatable::Item(wrapper_item)]
+                    };
+                }
+            }
+            item.attrs.extend(forwarded_attrs);
+            item.attrs.push(cx.attr_name_value_str(sym::rustc_test_marker, test_path_symbol, sp));
+            return if is_stmt {
+                vec![Annotatable::Stmt(Box::new(cx.stmt_item(item.span, item)))]
+            } else {
+                vec![Annotatable::Item(item)]
+            };
+        }
         return vec![];
     }
 

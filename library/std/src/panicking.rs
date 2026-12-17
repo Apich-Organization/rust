@@ -889,3 +889,50 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
 fn rust_panic(_: &mut dyn PanicPayload) -> ! {
     crate::intrinsics::abort();
 }
+
+#[cfg(all(not(test), not(panic = "immediate-abort")))]
+#[unsafe(no_mangle)]
+#[allow(improper_ctypes_definitions, unreachable_pub)]
+pub unsafe extern "C" fn __cargo_jit_try(
+    try_fn: fn(*mut u8),
+    data: *mut u8,
+    catch_fn: fn(*mut u8, *mut u8),
+) -> u8 {
+    unsafe { u8::from(intrinsics::catch_unwind(try_fn, data, catch_fn)) }
+}
+
+#[cfg(all(not(test), not(panic = "immediate-abort")))]
+#[unsafe(no_mangle)]
+#[allow(unreachable_pub)]
+pub unsafe extern "C" fn __cargo_jit_catch_unwind(
+    f_ptr: *const u8,
+    out_msg_buf: *mut u8,
+    out_msg_cap: usize,
+    out_msg_len: *mut usize,
+) -> u8 {
+    if f_ptr.is_null() {
+        return 1;
+    }
+    let f: extern "Rust" fn() = unsafe { crate::mem::transmute(f_ptr) };
+    match crate::panic::catch_unwind(crate::panic::AssertUnwindSafe(f)) {
+        Ok(()) => 0,
+        Err(payload) => {
+            let msg_str = payload_as_str(&*payload);
+            let is_non_str =
+                msg_str == "Box<dyn Any>" && !payload.is::<&str>() && !payload.is::<String>();
+            if !out_msg_buf.is_null() && !out_msg_len.is_null() && out_msg_cap > 0 {
+                let end = msg_str.floor_char_boundary(out_msg_cap);
+                let bytes = msg_str[..end].as_bytes();
+                unsafe {
+                    crate::ptr::copy_nonoverlapping(bytes.as_ptr(), out_msg_buf, bytes.len());
+                    *out_msg_len = bytes.len();
+                }
+            } else if !out_msg_len.is_null() {
+                unsafe {
+                    *out_msg_len = 0;
+                }
+            }
+            if is_non_str { 2 } else { 1 }
+        }
+    }
+}
